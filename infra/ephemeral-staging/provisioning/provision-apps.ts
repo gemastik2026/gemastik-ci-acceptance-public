@@ -2,6 +2,7 @@ import process from "node:process";
 import { fail, parseArgs } from "../scripts/lib/contracts.ts";
 import { PROFILE_NAMES, loadConfig } from "./config.ts";
 import type { ProfileName } from "./config.ts";
+import { createSshHostVerifierStore } from "./host-store.ts";
 import { startProvisioningServer } from "./server.ts";
 
 const USAGE = [
@@ -16,9 +17,8 @@ const USAGE = [
   "atau ditulis ke berkas. App lama tidak diadopsi atau dihapus.",
   "",
   "App verifier bersifat host-only: kredensialnya tidak ditulis ke environment",
-  "GitHub Actions dan kunci plaintext tidak ditampilkan atau disimpan. Karena belum",
-  "ada kanal penyimpanan kunci host yang teruji, status pemasangan host tetap",
-  "pending dan provisioning tidak dinyatakan selesai untuk produksi.",
+  "GitHub Actions dan kunci plaintext tidak ditampilkan. Kunci ditulis aman ke host",
+  "supervisor melalui SSH ke berkas root-only /etc/gemastik-ephemeral/verifier-app.*.",
   "",
   "Opsi:",
   "  --profile <nama>  Profil target: " + PROFILE_NAMES.join(" atau ") + " (bawaan: acceptance)",
@@ -60,6 +60,7 @@ async function main(): Promise<void> {
   const instance = await startProvisioningServer({
     port: parsePort(args),
     profile,
+    storeHostVerifier: createSshHostVerifierStore(),
   });
   process.stdout.write(
     `[provisioning] Profil ${config.profile} target ${config.repository.fullName}. Buka ${instance.url} di browser lokal untuk empat App: ${config.apps

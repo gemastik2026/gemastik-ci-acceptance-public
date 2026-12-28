@@ -840,7 +840,8 @@ jobs:
             --promotion-enabled "$PROMOTION_ENABLED" \
             --job-id "$CLEANUP_JOB_ID" \
             --runner-id "$RUNNER_ID" \
-            --staging-evidence evidence/staging/staging-evidence.json
+            --staging-evidence evidence/staging/staging-evidence.json \
+            --secret-env EVIDENCE_HMAC_SECRET
       - name: Cabut token cleanup
         if: always() && steps.cleanup_registrar.outcome == 'success'
         env:
