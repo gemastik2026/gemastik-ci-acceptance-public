@@ -1,0 +1,22 @@
+name: Buka PR sementara
+on:
+  push:
+    branches:
+      - ci/buka-pr
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  buka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Buka PR transisi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: bootstrap/transisi-verifier
+          PR_TITLE: "feat(ci): dukung kontrak workflow_call pada verifier transisi"
+          PR_BODY: "Menyesuaikan verifier kebijakan agar menerima kontrak workflow_call secara ketat sambil mempertahankan kontrak workflow_dispatch sampai pemasangan controller selesai."
+        run: |
+          set -euo pipefail
+          gh pr create --repo "$GITHUB_REPOSITORY" --base staging --head "$HEAD_BRANCH" --title "$PR_TITLE" --body "$PR_BODY"
