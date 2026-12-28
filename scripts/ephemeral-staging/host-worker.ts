@@ -1,9 +1,12 @@
 import {
+  chmodSync,
+  chownSync,
   closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -69,6 +72,7 @@ import {
 export const HOST_WORKER_RESULT_SCHEMA_VERSION = 1;
 export const HOST_WORKER_SUITE_TIMEOUT_MS = 160 * 60 * 1000;
 export const HOST_MIN_GPU_FREE_MEMORY_MIB = 1024;
+export const RUNTIME_GID_ENV = "GEMASTIK_RUNTIME_GID";
 export const HOST_WORKER_RESULT_FILE = "worker-result.json";
 export const HOST_WORKER_STAGING_SUITE_RESULT_FILE = "staging-suite-result.json";
 export const HOST_WORKER_LOG_FILE = "worker.log";
@@ -628,6 +632,77 @@ function quoteEnvValue(value: string): string {
   return JSON.stringify(value);
 }
 
+function grantGroupReadAccess(root: string, gid: number): void {
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) continue;
+    if (!stat.isDirectory() && !stat.isFile()) continue;
+    chownSync(current, -1, gid);
+    const mode = stat.mode & 0o777;
+    chmodSync(current, stat.isDirectory() ? mode | 0o050 : mode | 0o040);
+    if (stat.isDirectory()) {
+      for (const entry of readdirSync(current)) {
+        stack.push(path.join(current, entry));
+      }
+    }
+  }
+}
+
+export function prepareRootlessRuntimeAccess(options: {
+  stateRunDir: string;
+  candidateDir: string;
+  runRoot: string;
+  runtimeGid: number;
+  runKey: string;
+}): void {
+  if (!Number.isSafeInteger(options.runtimeGid) || options.runtimeGid <= 0) {
+    throw new BrokerError("GID runtime rootless tidak valid");
+  }
+  if (process.platform !== "linux") {
+    throw new BrokerError("Penyiapan akses runtime rootless hanya didukung Linux");
+  }
+  const gid = options.runtimeGid;
+  chownSync(options.stateRunDir, -1, gid);
+  chmodSync(options.stateRunDir, (lstatSync(options.stateRunDir).mode & 0o777) | 0o010);
+  grantGroupReadAccess(options.candidateDir, gid);
+  chownSync(options.runRoot, -1, gid);
+  chmodSync(options.runRoot, (lstatSync(options.runRoot).mode & 0o777) | 0o050);
+  const aiPlaneHome = path.join(options.runRoot, "ai-plane-home");
+  const prefix = options.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const bindRoots = [
+    path.join(aiPlaneHome, "data", "ollama"),
+    path.join(aiPlaneHome, "data", "mineru-api"),
+    path.join(aiPlaneHome, "data", "firecrawl-postgres"),
+    path.join(aiPlaneHome, "data", "index-slots", prefix, "postgres"),
+    path.join(aiPlaneHome, "data", "index-slots", prefix, "lightrag"),
+  ];
+  grantGroupReadAccess(aiPlaneHome, gid);
+  for (const bindRoot of bindRoots) {
+    mkdirSync(bindRoot, { recursive: true, mode: 0o777 });
+    let current = bindRoot;
+    while (current.startsWith(`${aiPlaneHome}${path.sep}`)) {
+      const stat = lstatSync(current);
+      if (stat.isDirectory()) {
+        chownSync(current, -1, gid);
+        chmodSync(current, current === bindRoot ? 0o777 : 0o750);
+      }
+      current = path.dirname(current);
+    }
+  }
+}
+
+function runtimeGidFromEnv(env: NodeJS.ProcessEnv): number | null {
+  const raw = env[RUNTIME_GID_ENV];
+  if (typeof raw !== "string" || raw.trim().length === 0) return null;
+  if (!/^[1-9][0-9]*$/.test(raw.trim())) {
+    throw new BrokerError(`${RUNTIME_GID_ENV} wajib bilangan bulat positif`);
+  }
+  return Number(raw.trim());
+}
+
 export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   const e: Record<string, string> = { ...prepared.environment.env };
   const get = (key: string, fallback = ""): string => {
@@ -992,6 +1067,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
     }
 
     (deps.prepareRuntimeEnvironment ?? augmentStagingRuntimeEnvironment)(prepared);
+    const runtimeGid = runtimeGidFromEnv(options.env);
     const provisionPrepared = deps.provisionPreparedRun ?? provisionPreparedRun;
     const provisioned = provisionPrepared(prepared, {
       stateRoot: config.stateRoot,
@@ -1007,6 +1083,15 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       releaseHostLockOnError: false,
     });
     log("runtime GPU staging siap");
+    if (runtimeGid !== null) {
+      prepareRootlessRuntimeAccess({
+        stateRunDir: paths.runDir,
+        candidateDir: paths.candidateStageDir,
+        runRoot: provisioned.paths.runRoot,
+        runtimeGid,
+        runKey,
+      });
+    }
 
     if (existsSync(paths.stagingSuiteResultFile)) {
       rmSync(paths.stagingSuiteResultFile, { force: true });
