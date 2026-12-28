@@ -208,6 +208,7 @@ jobs:
       SUPERVISOR_KNOWN_HOSTS: ${{ secrets.SUPERVISOR_KNOWN_HOSTS }}
       SUPERVISOR_SIGNING_KEY: ${{ secrets.SUPERVISOR_SIGNING_KEY }}
     permissions:
+      actions: read # izin: metadata-job
       contents: read
   promote:
     name: promote
