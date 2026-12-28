@@ -155,10 +155,11 @@ function isHostWorkerResult(value: unknown): value is HostWorkerResult {
   if (value["evidenceDigest"] !== null && typeof value["evidenceDigest"] !== "string") {
     return false;
   }
-  if (!Array.isArray(value["checks"])) return false;
+  const checks: unknown = value["checks"];
+  if (!Array.isArray(checks)) return false;
   if (
-    value["checks"].some(
-      (entry) =>
+    checks.some(
+      (entry: unknown) =>
         !isRecord(entry) ||
         typeof entry["name"] !== "string" ||
         typeof entry["result"] !== "string",

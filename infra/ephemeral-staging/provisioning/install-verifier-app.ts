@@ -46,16 +46,26 @@ function atomicWrite(target: string, content: string): void {
   }
 }
 
-async function readInput(): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of process.stdin) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-    total += buffer.length;
-    if (total > MAX_INPUT_BYTES) throw new Error("Masukan kredensial verifier terlalu besar");
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks).toString("utf8");
+function readInput(): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    process.stdin.on("data", (chunk: Buffer | string) => {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buffer.length;
+      if (total > MAX_INPUT_BYTES) {
+        reject(new Error("Masukan kredensial verifier terlalu besar"));
+        return;
+      }
+      chunks.push(buffer);
+    });
+    process.stdin.on("end", () => {
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    process.stdin.on("error", (error: Error) => {
+      reject(error);
+    });
+  });
 }
 
 async function main(): Promise<void> {
