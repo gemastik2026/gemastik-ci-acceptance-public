@@ -4,5 +4,5 @@ rules:
       - trusted-quality.yml:3
   self-repository:
     ignore:
-      - full-validation.yml:94
+      - full-validation.yml:97
       - pr.yml:25

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -46,15 +46,9 @@ function collectSpecs(
         const last = results.at(-1);
         return last?.status ?? test.status ?? "unknown";
       });
-      const status = statuses.includes("failed")
-        ? "failed"
-        : statuses.includes("timedOut")
-          ? "timedOut"
-          : statuses.includes("skipped")
-            ? "skipped"
-            : statuses.length > 0
-              ? "passed"
-              : "unknown";
+      const status =
+        statuses.find((entry) => entry !== "passed") ??
+        (statuses.length > 0 ? "passed" : "unknown");
       const durationMs = tests.reduce((sum, test) => {
         const results = test.results ?? [];
         return sum + (results.at(-1)?.duration ?? 0);
@@ -96,6 +90,30 @@ function gitSha(): string {
   return result.status === 0 ? result.stdout.trim().replace(/\s+/g, "") : "unknown";
 }
 
+function runPlaywright(
+  root: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: number | null; error?: Error }> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      [
+        path.join(root, "node_modules", "playwright", "cli.js"),
+        "test",
+        "--config",
+        path.join(root, "e2e", "synthetic", "playwright.config.ts"),
+      ],
+      { cwd: root, env, stdio: "inherit" },
+    );
+    child.once("error", (error) => {
+      resolve({ status: null, error });
+    });
+    child.once("exit", (status) => {
+      resolve({ status });
+    });
+  });
+}
+
 function eventSummary(events: ReadonlyArray<{ type: string }>): Record<string, number> {
   return events.reduce<Record<string, number>>((accumulator, event) => {
     accumulator[event.type] = (accumulator[event.type] ?? 0) + 1;
@@ -123,6 +141,9 @@ async function main(): Promise<void> {
   const signalHandlers: Array<{ signal: NodeJS.Signals; handler: () => void }> = [];
   const signalState = { interrupted: false };
   try {
+    if (external && process.env["E2E_MOCK_AI_URL"]) {
+      throw new Error("Runtime staging eksternal tidak boleh memakai AI mock");
+    }
     const env: NodeJS.ProcessEnv = { ...process.env, E2E_SYNTHETIC_RUN_ID: runId };
     if (!external) {
       pageServer = await startControlledPageServer(runId);
@@ -143,12 +164,7 @@ async function main(): Promise<void> {
       env["E2E_SYNTHETIC_RUN_ID"] = runId;
     }
 
-    const cli = path.join(root, "node_modules", "playwright", "cli.js");
-    const result = spawnSync(
-      process.execPath,
-      [cli, "test", "--config", path.join(root, "e2e", "synthetic", "playwright.config.ts")],
-      { cwd: root, env, stdio: "inherit" },
-    );
+    const result = await runPlaywright(root, env);
     if (result.error) throw result.error;
     exitCode = signalState.interrupted ? 130 : (result.status ?? 1);
   } catch (error) {

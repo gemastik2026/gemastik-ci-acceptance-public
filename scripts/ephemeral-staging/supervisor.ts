@@ -47,6 +47,7 @@ import type {
 } from "./runtime.ts";
 import {
   atomicWriteFile,
+  canonicalJson,
   ensureDir,
   isRecord,
   isUnknownArray,
@@ -162,7 +163,7 @@ export function verifyModelCache(
         errors.push(`Metadata sumber cache model hilang untuk ${spec.key}`);
       } else {
         for (const [key, value] of Object.entries(expectedMetadata)) {
-          if (JSON.stringify(metadata[key]) !== JSON.stringify(value)) {
+          if (canonicalJson(metadata[key]) !== canonicalJson(value)) {
             errors.push(`Metadata sumber cache model tidak cocok (${key}) untuk ${spec.key}`);
           }
         }
@@ -668,7 +669,7 @@ function supervisorCliMain(): void {
       backend: provisionDocker ? createDockerRuntimeBackend() : preparationOnlyBackend,
     });
     process.stdout.write(
-      `${JSON.stringify(
+      JSON.stringify(
         {
           runKey: started.identity.runKey,
           paths: started.paths,
@@ -677,7 +678,7 @@ function supervisorCliMain(): void {
         },
         null,
         2,
-      )}\n`,
+      ) + "\n",
     );
     return;
   }

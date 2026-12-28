@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import process from "node:process";
 
@@ -41,6 +41,10 @@ export interface MockServer {
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
 }
 
 function stringValue(value: unknown, fallback = ""): string {
@@ -155,7 +159,7 @@ function parseJsonLoose(raw: string): unknown {
 
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
+  if (!isUnknownArray(content)) return "";
   return content
     .map((part) => {
       if (typeof part === "string") return part;
@@ -167,7 +171,7 @@ function messageText(content: unknown): string {
 }
 
 function toolNamesFrom(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
+  if (!isUnknownArray(value)) return [];
   return value.flatMap((entry) => {
     if (!isRecord(entry)) return [];
     if (typeof entry["name"] === "string") return [entry["name"]];
@@ -178,7 +182,16 @@ function toolNamesFrom(value: unknown): string[] {
 }
 
 function nativeToolCall(name: string, args: JsonRecord): JsonRecord {
-  return { function: { name, arguments: args } };
+  return {
+    id: `synthetic-tool-${randomUUID()}`,
+    type: "function",
+    function: { name, arguments: args },
+  };
+}
+
+function isStatusToolName(name: string): boolean {
+  const normalized = name.toLowerCase();
+  return normalized.includes("lookup_status") || normalized.endsWith("get_application_status");
 }
 
 function statusLabel(status: string): string {
@@ -194,18 +207,46 @@ function statusLabel(status: string): string {
 }
 
 function statusAnswer(content: string): string | null {
-  const parsed = parseJsonLoose(content);
-  const searchSource = isRecord(parsed) ? JSON.stringify(parsed) : content;
-  const ticket = /"ticket_number"\s*:\s*"([^"]+)"/.exec(searchSource)?.[1] ?? "";
-  const status = /"status"\s*:\s*"([^"]+)"/.exec(searchSource)?.[1] ?? "";
-  if (!ticket && !status) return null;
-  const label = status ? statusLabel(status) : "Menunggu";
-  return `Status permohonan ${ticket || "(tanpa tiket)"}: ${label}.`;
+  const records: Array<{ ticket: string; status: string }> = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 8 || value === null || value === undefined) return;
+    if (typeof value === "string") {
+      const parsed = parseJsonLoose(value);
+      if (parsed !== null) visit(parsed, depth + 1);
+      return;
+    }
+    if (isUnknownArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    if (!isRecord(value)) return;
+    const ticketValue = value["ticket_number"] ?? value["nomor_tiket"];
+    const statusValue = value["status"];
+    if (typeof ticketValue === "string" && typeof statusValue === "string") {
+      records.push({ ticket: ticketValue, status: statusValue });
+    }
+    for (const key of [
+      "text",
+      "content",
+      "structuredContent",
+      "data",
+      "items",
+      "result",
+      "message",
+      "output",
+    ]) {
+      if (key in value) visit(value[key], depth + 1);
+    }
+  };
+  visit(content, 0);
+  const record = records[0];
+  if (!record) return null;
+  return `Status permohonan ${record.ticket}: ${statusLabel(record.status)}.`;
 }
 
 function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
   const messagesRaw = body["messages"];
-  const messages: JsonRecord[] = Array.isArray(messagesRaw) ? messagesRaw.filter(isRecord) : [];
+  const messages: JsonRecord[] = isUnknownArray(messagesRaw) ? messagesRaw.filter(isRecord) : [];
   const tools = toolNamesFrom(body["tools"]);
   const last = messages.at(-1);
   const userMessages = messages.filter((entry) => entry["role"] === "user");
@@ -233,7 +274,7 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
     eval_count: 24,
   });
 
-  if (!Array.isArray(body["tools"])) {
+  if (!isUnknownArray(body["tools"])) {
     const parsed = parseJsonLoose(rawUserText);
     if (isRecord(parsed)) {
       if (typeof parsed["nomor_tiket"] === "string") {
@@ -256,7 +297,7 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
     const content = messageText(last["content"]);
     if (toolName === "search_services") {
       const parsed = parseJsonLoose(content);
-      const items = isRecord(parsed) && Array.isArray(parsed["items"]) ? parsed["items"] : [];
+      const items = isRecord(parsed) && isUnknownArray(parsed["items"]) ? parsed["items"] : [];
       const records = items.filter(isRecord);
       const pick =
         records.find((item) => {
@@ -280,10 +321,10 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
     if (toolName === "knowledge_search") {
       const parsed = parseJsonLoose(content);
       const sections =
-        isRecord(parsed) && Array.isArray(parsed["sections"]) ? parsed["sections"] : [];
+        isRecord(parsed) && isUnknownArray(parsed["sections"]) ? parsed["sections"] : [];
       for (const section of sections) {
         if (!isRecord(section)) continue;
-        const claims = Array.isArray(section["claims"]) ? section["claims"] : [];
+        const claims = isUnknownArray(section["claims"]) ? section["claims"] : [];
         const claim = claims.find(isRecord);
         if (claim && typeof claim["id"] === "string") {
           return final(`Berdasarkan sumber resmi: [[${claim["id"]}]]`);
@@ -297,14 +338,14 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
     if (toolName === "list_services") {
       const parsed = parseJsonLoose(content);
       const items =
-        isRecord(parsed) && Array.isArray(parsed["items"]) ? parsed["items"].filter(isRecord) : [];
+        isRecord(parsed) && isUnknownArray(parsed["items"]) ? parsed["items"].filter(isRecord) : [];
       const names = items
         .map((item) => stringValue(item["name"]))
         .filter(Boolean)
         .join(", ");
       return final(names.length > 0 ? `Layanan tersedia: ${names}.` : "Belum ada layanan aktif.");
     }
-    if (/lookup_status|get_application_status$/i.test(toolName)) {
+    if (isStatusToolName(toolName)) {
       const answer = statusAnswer(content);
       return final(answer ?? "Status pengajuan belum dapat ditampilkan.");
     }
@@ -313,10 +354,10 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
 
   const allText = messages.map((entry) => messageText(entry["content"])).join("\n");
   const ticketMatch =
-    /\b\d{3}\/PPID\/[A-Za-z]{3}\/\d{4}\b/.exec(rawUserText) ??
-    /\b\d{3}\/PPID\/[A-Za-z]{3}\/\d{4}\b/.exec(allText);
+    /\b\d{3}\/PPID\/[A-Za-z]+\/\d{4}\b/.exec(rawUserText) ??
+    /\b\d{3}\/PPID\/[A-Za-z]+\/\d{4}\b/.exec(allText);
   if (/cek status|status (?:permohonan|tiket)|lacak|tiket/i.test(userText)) {
-    const statusTool = tools.find((name) => /lookup_status|get_application_status$/i.test(name));
+    const statusTool = tools.find((name) => isStatusToolName(name));
     if (statusTool) {
       return call(statusTool, { ticket_number: ticketMatch?.[0] ?? "" });
     }
@@ -340,25 +381,87 @@ function chooseOllamaResponse(body: JsonRecord, runId: string): JsonRecord {
   return final("Baik, saya siap membantu.");
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function tagNameOf(rawTag: string): string {
+  const body = rawTag.startsWith("/") ? rawTag.slice(1) : rawTag;
+  let end = 0;
+  while (end < body.length) {
+    const char = body.charAt(end);
+    const alpha = (char >= "a" && char <= "z") || (char >= "A" && char <= "Z");
+    const digit = char >= "0" && char <= "9";
+    if (!alpha && !digit && char !== "-") break;
+    end += 1;
+  }
+  return body.slice(0, end).toLowerCase();
+}
+
+function isClosingTagStart(lowerHtml: string, index: number): boolean {
+  const char = lowerHtml.charAt(index);
+  return (
+    char === ">" || char === " " || char === "\t" || char === "\n" || char === "\r" || char === "/"
+  );
+}
+
+function skipTagContent(html: string, lowerHtml: string, tagName: string, from: number): number {
+  const marker = `</${tagName}`;
+  let closingStart = lowerHtml.indexOf(marker, from);
+  while (closingStart >= 0) {
+    if (isClosingTagStart(lowerHtml, closingStart + marker.length)) {
+      const closingEnd = html.indexOf(">", closingStart + marker.length);
+      return closingEnd < 0 ? html.length : closingEnd + 1;
+    }
+    closingStart = lowerHtml.indexOf(marker, closingStart + 1);
+  }
+  return html.length;
+}
+
 function htmlToText(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const lowerHtml = html.toLowerCase();
+  let text = "";
+  let index = 0;
+  while (index < html.length) {
+    const open = html.indexOf("<", index);
+    if (open < 0) {
+      text += html.slice(index);
+      break;
+    }
+    text += html.slice(index, open);
+    const close = html.indexOf(">", open + 1);
+    if (close < 0) {
+      text += html.slice(open);
+      break;
+    }
+    const rawTag = html.slice(open + 1, close).trim();
+    const tagName = tagNameOf(rawTag);
+    if (!rawTag.startsWith("/") && (tagName === "script" || tagName === "style")) {
+      index = skipTagContent(html, lowerHtml, tagName, close + 1);
+      continue;
+    }
+    index = close + 1;
+  }
+  return text.replace(/\s+/g, " ").trim();
 }
 
 export async function startControlledPageServer(runId: string): Promise<MockServer> {
   const events: MockEvent[] = [];
   const token = `PUBLIK-SINTETIS-${runId.toUpperCase()}`;
+  const safeRunId = escapeHtml(runId);
+  const safeToken = escapeHtml(token);
   const html = [
     '<!doctype html><html lang="id"><head><meta charset="utf-8" />',
-    `<title>Berita Kendali Sintetis ${runId}</title>`,
-    `<meta name="description" content="Halaman uji terkendali ${token}" />`,
+    "<title>Berita Kendali Sintetis " + safeRunId + "</title>",
+    '<meta name="description" content="Halaman uji terkendali ' + safeToken + '" />',
     "</head><body><main>",
     "<h1>Berita Kendali Sintetis</h1>",
-    `<p>Penanda halaman: ${token}.</p>`,
+    "<p>Penanda halaman: " + safeToken + ".</p>",
     "<p>Konten ini disajikan oleh server halaman yang dikendalikan tim pengujian.</p>",
     "</main></body></html>",
   ].join("");
@@ -414,7 +517,7 @@ export async function startMockAiPlane(options: MockOptions): Promise<MockServer
       const body = await readJsonBody(request);
       events.push({
         type: "ollama_chat",
-        detail: Array.isArray(body["tools"]) ? "agent" : "completion",
+        detail: isUnknownArray(body["tools"]) ? "agent" : "completion",
       });
       sendJson(response, 200, {
         model: stringValue(body["model"], "synthetic-model"),
@@ -544,12 +647,17 @@ export async function startMockAiPlane(options: MockOptions): Promise<MockServer
         return tokens.some((token) => entry.markdown.toLowerCase().includes(token));
       });
       const chosen = selected.length > 0 ? selected : matching;
-      const chunks = chosen.slice(0, limit).map((entry, index) => ({
-        chunkId: `chunk-${entry.documentKey.slice(0, 12)}-${String(index)}`,
-        documentKey: entry.documentKey,
-        text: entry.markdown.replace(/\s+/g, " ").trim().slice(0, 2_000),
-        rank: index,
-      }));
+      const chunks = chosen
+        .flatMap((entry, entryIndex) => {
+          const text = entry.markdown.replace(/\s+/g, " ").trim().slice(0, 2_000);
+          return [0, 1].map((slot) => ({
+            chunkId: `chunk-${entry.documentKey.slice(0, 12)}-${String(entryIndex)}-${String(slot)}`,
+            documentKey: entry.documentKey,
+            text,
+          }));
+        })
+        .slice(0, limit)
+        .map((chunk, index) => ({ ...chunk, rank: index }));
       events.push({ type: "lightrag_retrieve", detail: String(chunks.length) });
       sendJson(response, 200, { apiVersion: "1", chunks, dropped: 0 });
       return;
@@ -568,7 +676,7 @@ export async function startMockAiPlane(options: MockOptions): Promise<MockServer
     if (pathname === "/v1/knowledge/rerank" && method === "POST") {
       const body = await readJsonBody(request);
       const need = isRecord(body["need"]) ? body["need"] : {};
-      const candidates = Array.isArray(body["candidates"])
+      const candidates = isUnknownArray(body["candidates"])
         ? body["candidates"].filter(isRecord)
         : [];
       const topK = typeof body["topK"] === "number" ? body["topK"] : 8;
@@ -586,7 +694,7 @@ export async function startMockAiPlane(options: MockOptions): Promise<MockServer
     }
     if (pathname === "/v1/knowledge/synthesize" && method === "POST") {
       const body = await readJsonBody(request);
-      const evidence = Array.isArray(body["evidence"]) ? body["evidence"].filter(isRecord) : [];
+      const evidence = isUnknownArray(body["evidence"]) ? body["evidence"].filter(isRecord) : [];
       const first = evidence[0];
       events.push({ type: "lightrag_synthesize" });
       const id = first ? stringValue(first["id"], "e1") : "e1";
@@ -715,7 +823,10 @@ export async function startMockAiPlane(options: MockOptions): Promise<MockServer
           `${options.controlledPageBaseUrl}/berita?source=${encodeURIComponent(requestedUrl)}`,
           { signal: AbortSignal.timeout(10_000) },
         );
-        if (pageResponse.ok) html = await pageResponse.text();
+        if (pageResponse.ok) {
+          html = await pageResponse.text();
+          events.push({ type: "controlled_page", detail: requestedUrl });
+        }
       } catch {
         html = htmlFallback;
       }

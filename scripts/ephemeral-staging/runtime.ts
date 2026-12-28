@@ -1401,7 +1401,6 @@ export function waitForGpuAvailability(options: GpuPreflightOptions): GpuPreflig
   const timeoutMs = options.waitTimeoutMs ?? 120_000;
   const pollIntervalMs = options.pollIntervalMs ?? 5_000;
   const started = now();
-  let lastReason = "GPU belum diperiksa";
   let lastGpus: GpuInfo[] = [];
   for (;;) {
     try {
@@ -1443,7 +1442,7 @@ export function waitForGpuAvailability(options: GpuPreflightOptions): GpuPreflig
         waitedMs: now() - started,
       };
     }
-    lastReason = `GPU sibuk: ${busy
+    const busyReason = `GPU sibuk: ${busy
       .map(
         (gpu) =>
           `${gpu.uuid} bebas ${String(gpu.memoryFreeMiB)} MiB < ${String(options.minFreeMemoryMiB)} MiB`,
@@ -1453,7 +1452,7 @@ export function waitForGpuAvailability(options: GpuPreflightOptions): GpuPreflig
     if (elapsed >= timeoutMs) {
       return {
         ok: false,
-        reason: `${lastReason}; melewati batas tunggu ${String(timeoutMs)} ms`,
+        reason: `${busyReason}; melewati batas tunggu ${String(timeoutMs)} ms`,
         gpus: lastGpus,
         selected,
         waitedMs: elapsed,

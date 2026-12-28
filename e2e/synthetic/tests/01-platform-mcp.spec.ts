@@ -2,6 +2,7 @@ import { expect, test } from "playwright/test";
 import {
   config,
   isRecord,
+  isUnknownArray,
   loginPlatform,
   platformRequest,
   readState,
@@ -26,9 +27,9 @@ test("platform: admin masuk, menghubungkan tiga MCP, discovery, dan publikasi re
   const existingResponse = await platformRequest(context, "/platform/institutions");
   expect(existingResponse.ok()).toBeTruthy();
   const existingRaw = await responseJson(existingResponse);
-  const existingList = Array.isArray(existingRaw)
+  const existingList = isUnknownArray(existingRaw)
     ? existingRaw
-    : isRecord(existingRaw) && Array.isArray(existingRaw["institutions"])
+    : isRecord(existingRaw) && isUnknownArray(existingRaw["institutions"])
       ? existingRaw["institutions"]
       : [];
   const institutions: Record<string, { id: string; slug: string; name: string }> = {};
@@ -70,7 +71,7 @@ test("platform: admin masuk, menghubungkan tiga MCP, discovery, dan publikasi re
       endpoint: "http://ppid-mcp-server:8001/mcp",
       token: cfg.ppidMcpToken,
       institution: ppidInstitution,
-      tool: "ppid.list_services",
+      tool: "ppid.lookup_status",
     },
     {
       key: "dukcapil",
@@ -114,7 +115,19 @@ test("platform: admin masuk, menghubungkan tiga MCP, discovery, dan publikasi re
     }
     await dialog.locator("#mcp-bearer").fill(item.token);
     await dialog.getByRole("button", { name: "Simpan koneksi", exact: true }).click();
-    await dialog.waitFor({ state: "hidden", timeout: 30_000 });
+    await page
+      .getByText("Koneksi MCP berhasil disimpan.", { exact: false })
+      .first()
+      .waitFor({ timeout: 30_000 });
+    if (await dialog.isVisible().catch(() => false)) {
+      const closeButton = dialog.getByRole("button", { name: "Close", exact: true });
+      if ((await closeButton.count()) > 0) {
+        await closeButton.click();
+      } else {
+        await page.keyboard.press("Escape");
+      }
+      await dialog.waitFor({ state: "hidden", timeout: 30_000 });
+    }
     const row = page.getByRole("row").filter({ hasText: item.name }).first();
     await row.waitFor({ timeout: 30_000 });
     await row.getByRole("link", { name: "Kelola", exact: true }).click();

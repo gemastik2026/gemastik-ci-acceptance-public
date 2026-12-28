@@ -868,6 +868,11 @@ export function compareEslintSourceStatic(
 
 export function verifyWorkflowSafety(workflows: Record<string, string>): string[] {
   const errors: string[] = [];
+  const hasInput = (content: string, input: string): boolean =>
+    content.split(/\r?\n/).some((line) => {
+      const trimmed = line.trim();
+      return line.startsWith("      ") && !line.startsWith("       ") && trimmed === input + ":";
+    });
   const pr = workflows[".github/workflows/pr.yml"];
   if (
     pr &&
@@ -892,8 +897,12 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
     ) {
       errors.push("Security wajib menerima input candidate_sha");
     }
-    if (!/ref: \$\{\{\s*inputs\.candidate_sha\s*\}\}/.test(security)) {
-      errors.push("Checkout Security wajib memakai candidate_sha");
+    if (
+      !/CANDIDATE_REVISION:\s*\$\{\{\s*inputs\.candidate_sha\s*\}\}/.test(security) ||
+      !/ref:\s*\$\{\{\s*env\.CANDIDATE_REVISION\s*\}\}/.test(security) ||
+      /ref:\s*\$\{\{\s*inputs\.candidate_sha\s*\}\}/.test(security)
+    ) {
+      errors.push("Checkout Security wajib memakai candidate_sha melalui CANDIDATE_REVISION");
     }
   }
   const fullValidation = workflows[".github/workflows/full-validation.yml"];
@@ -902,12 +911,19 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
       errors.push("Full validation wajib dipicu workflow_dispatch");
     }
     for (const input of ["candidate_sha", "expected_main_sha", "correlation_id"]) {
-      if (!new RegExp(`^ {6}${input}:\\s*$`, "m").test(fullValidation)) {
+      if (!hasInput(fullValidation, input)) {
         errors.push(`Input dispatch full validation wajib tersedia: ${input}`);
       }
     }
     if (/^ {2}(?:push|schedule):\s*$/m.test(fullValidation)) {
       errors.push("Full validation tidak boleh dipicu push atau jadwal");
+    }
+    if (
+      !/CANDIDATE_REVISION:\s*\$\{\{\s*inputs\.candidate_sha\s*\}\}/.test(fullValidation) ||
+      !/ref:\s*\$\{\{\s*env\.CANDIDATE_REVISION\s*\}\}/.test(fullValidation) ||
+      /ref:\s*\$\{\{\s*inputs\.candidate_sha\s*\}\}/.test(fullValidation)
+    ) {
+      errors.push("Full validation wajib checkout candidate_sha melalui CANDIDATE_REVISION");
     }
     if (
       !fullValidation.includes("uses: ./.github/workflows/security.yml") ||

@@ -16,8 +16,6 @@
         "scripts/knowledge-*.ts",
         "scripts/test-browser-*.ts",
         "scripts/mcp-ownership-fixtures.ts",
-        "e2e/synthetic/run.ts",
-        "e2e/synthetic/verify-isolation.ts",
         "e2e/synthetic/playwright.config.ts",
         "e2e/synthetic/tests/*.ts"
       ],

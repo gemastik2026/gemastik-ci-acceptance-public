@@ -10,6 +10,7 @@ import {
   Query,
   Req,
   Res,
+  StreamableFile,
 } from "@nestjs/common";
 import type { Request, Response } from "express";
 import type { RequestActor } from "../common/actor";
@@ -88,7 +89,7 @@ export class WorkspaceScrapingController {
     @Param("resultId") resultId: string,
     @Param("artifact") artifact: string,
     @CurrentActor() actor: RequestActor | undefined,
-    @Res() response: Response,
+    @Res({ passthrough: true }) response: Response,
   ) {
     const result = await this.scraping.artifact({
       scope: this.scope(actor, slug),
@@ -96,11 +97,13 @@ export class WorkspaceScrapingController {
       resultId,
       artifact,
     });
-    response.setHeader("Content-Type", result.contentType);
     response.setHeader("Cache-Control", "private, no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
-    response.end(typeof result.body === "string" ? Buffer.from(result.body, "utf8") : result.body);
+    return new StreamableFile(
+      typeof result.body === "string" ? Buffer.from(result.body, "utf8") : result.body,
+      { type: result.contentType },
+    );
   }
 
   @Get(":jobId")
@@ -274,7 +277,7 @@ export class PlatformScrapingController {
     @Param("resultId") resultId: string,
     @Param("artifact") artifact: string,
     @CurrentActor() actor: RequestActor | undefined,
-    @Res() response: Response,
+    @Res({ passthrough: true }) response: Response,
   ) {
     const result = await this.scraping.artifact({
       scope: this.scope(actor),
@@ -282,11 +285,13 @@ export class PlatformScrapingController {
       resultId,
       artifact,
     });
-    response.setHeader("Content-Type", result.contentType);
     response.setHeader("Cache-Control", "private, no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     response.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
-    response.end(typeof result.body === "string" ? Buffer.from(result.body, "utf8") : result.body);
+    return new StreamableFile(
+      typeof result.body === "string" ? Buffer.from(result.body, "utf8") : result.body,
+      { type: result.contentType },
+    );
   }
 
   @Get(":jobId")

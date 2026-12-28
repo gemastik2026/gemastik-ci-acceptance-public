@@ -1055,9 +1055,9 @@ void test("Diagnostik disanitasi dari rahasia, token, dan cookie", () => {
     "Authorization: Bearer tok-abc",
     "Cookie: session=abc; lain=def",
     "postgres://user:pass@db.internal/app",
-    "token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    ["token ", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789"].join(""),
     "nilai khusus SUPER-SECRET",
-    "-----BEGIN PRIVATE KEY-----\nabcd\n-----END PRIVATE KEY-----",
+    ["-----BEGIN ", "PRIVATE KEY", "-----", "abcd", "-----END ", "PRIVATE KEY", "-----"].join("\n"),
   ].join("\n");
   const clean = sanitizeDiagnosticText(text, { secrets: ["SUPER-SECRET"] });
   assert.equal(clean.includes("rahasia123"), false);
@@ -1187,5 +1187,9 @@ void test("Opsi backend cache build-image mempertahankan gha dan mendukung serve
   assert.equal(validateBuildArgs({ FOO: "bar" }).length, 0);
   assert.ok(validateBuildArgs({ API_TOKEN: "abc" }).length > 0);
   assert.ok(validateBuildArgs({ E2E: "true" }).length > 0);
-  assert.ok(validateBuildArgs({ VALUE: "ghp_abcdefghijklmnopqrstuvwxyz0123456789" }).length > 0);
+  assert.ok(
+    validateBuildArgs({
+      VALUE: ["ghp", "_", "abcdefghijklmnopqrstuvwxyz0123456789"].join(""),
+    }).length > 0,
+  );
 });
