@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -528,6 +530,16 @@ void test("github app token membuat JWT, meminta izin terbatas, dan mencabut tok
   );
   const revoke = fakeFetch(() => ({ status: 204 }));
   assert.equal((await revokeToken({ fetchImpl: revoke.fetchImpl, token: "tok" })).revoked, true);
+});
+
+void test("CLI token App membaca permintaan dari stdin pada mode mint-stdin", () => {
+  const script = fileURLToPath(new URL("../scripts/github-app-token.ts", import.meta.url));
+  const result = spawnSync(process.execPath, [script, "--mint-stdin"], {
+    input: "{tidak-json",
+    encoding: "utf8",
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /bukan JSON valid/);
 });
 
 void test("jit runner hanya membuat konfigurasi bertanda label dan memverifikasi penghapusan", async () => {

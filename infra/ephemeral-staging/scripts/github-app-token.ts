@@ -209,7 +209,7 @@ function readStdinText(): Promise<string> {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  if (args.has("--mint-stdin")) {
+  if (args.has("mint-stdin")) {
     const raw = await readStdinText();
     let parsedInput: unknown;
     try {
