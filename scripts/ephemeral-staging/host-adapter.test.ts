@@ -5,6 +5,7 @@ import { generateKeyPairSync } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -39,6 +40,7 @@ import { createBrokerAdapter } from "./host-adapter.ts";
 import type { HostAdapterDependencies } from "./host-adapter.ts";
 import {
   hostWorkerPaths,
+  prepareRootlessRuntimeAccess,
   readHostWorkerResultFile,
   resolveVerifierToken,
   runHostWorker,
@@ -1667,5 +1669,40 @@ void test("Cleanup fallback membereskan VM mati saat destroy gagal dan Scoped Do
     assert.ok(result.discovered.some((entry) => entry.kind === "container" && entry.id === "sisa"));
     assert.ok(result.residue.some((entry) => entry.includes("container:sisa")));
     assert.equal(result.ok, false);
+  });
+});
+
+void test("Akses runtime rootless membuka kandidat dan bind mount tanpa membuka berkas worker", async (t) => {
+  if (process.platform !== "linux" || typeof process.getgid !== "function") {
+    t.skip("Khusus Linux dengan gid proses");
+    return;
+  }
+  const gid = process.getgid();
+  await withTemp("rootless-access-", (root) => {
+    const stateRunDir = path.join(root, "state", "runs", RUN_KEY);
+    const candidateDir = path.join(stateRunDir, "candidate");
+    const runRoot = path.join(root, "work", RUN_KEY);
+    const aiPlaneHome = path.join(runRoot, "ai-plane-home");
+    mkdirSync(candidateDir, { recursive: true, mode: 0o700 });
+    mkdirSync(path.join(aiPlaneHome, "data"), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(stateRunDir, "inventory.json"), "{}", { mode: 0o600 });
+    writeFileSync(path.join(candidateDir, "source.ts"), "export const nilai = 1;\n", {
+      mode: 0o600,
+    });
+    prepareRootlessRuntimeAccess({
+      stateRunDir,
+      candidateDir,
+      runRoot,
+      runtimeGid: gid,
+      runKey: RUN_KEY,
+    });
+    assert.equal(lstatSync(stateRunDir).gid, gid);
+    assert.equal(lstatSync(stateRunDir).mode & 0o010, 0o010);
+    assert.equal(lstatSync(path.join(stateRunDir, "inventory.json")).mode & 0o040, 0);
+    assert.equal(lstatSync(path.join(candidateDir, "source.ts")).gid, gid);
+    assert.equal(lstatSync(path.join(candidateDir, "source.ts")).mode & 0o040, 0o040);
+    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "ollama")).mode & 0o777, 0o777);
+    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "mineru-api")).mode & 0o777, 0o777);
+    assert.equal(lstatSync(runRoot).gid, gid);
   });
 });
