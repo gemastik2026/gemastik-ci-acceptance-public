@@ -1,0 +1,266 @@
+services:
+  platform-web-dev-init:
+    image: alpine:3.22.1
+    user: "0:0"
+    command: ["sh", "-c", "chown -R ${PLATFORM_UID:-1000}:${PLATFORM_GID:-1000} /next"]
+    volumes:
+      - type: volume
+        source: platform_web_next
+        target: /next
+
+  platform-web:
+    build:
+      target: development
+    user: "${PLATFORM_UID:-1000}:${PLATFORM_GID:-1000}"
+    command: ["sh", "-c", "npm run dev --workspace @gemastik/platform-web -- --hostname 0.0.0.0"]
+    depends_on: !override
+      platform-web-dev-init:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: development
+      API_INTERNAL_URL: http://platform-api:4000
+      OLLAMA_BASE_URL: http://host.docker.internal:21434
+      LIGHTRAG_ADAPTER_URL: http://host.docker.internal:19621
+      FIRECRAWL_BASE_URL: http://host.docker.internal:13002
+      PLATFORM_MCP_AGGREGATE_DEV: "true"
+      MCP_CREDENTIAL_KEY_BASE64: ${MCP_CREDENTIAL_KEY_BASE64:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      WATCHPACK_POLLING: "true"
+    networks:
+      - default
+    volumes:
+      - ./systems/platform/web:/usr/src/app/systems/platform/web
+      - platform_web_node_modules:/usr/src/app/node_modules
+      - type: volume
+        source: platform_web_next
+        target: /usr/src/app/systems/platform/web/.next
+        volume:
+          nocopy: true
+
+  platform-api:
+    build:
+      target: base
+    command:
+      - sh
+      - -c
+      - >-
+        npm run migration:run --workspace @gemastik/platform-api &&
+        npm run bootstrap --workspace @gemastik/platform-api &&
+        npm run dev --workspace @gemastik/platform-api
+    environment:
+      NODE_ENV: development
+      DATABASE_SSL: "false"
+      PLATFORM_MCP_AGGREGATE_DEV: "true"
+    volumes:
+      - ./systems/platform/api:/usr/src/app/systems/platform/api
+      - platform_api_node_modules:/usr/src/app/node_modules
+
+  platform-db:
+    ports:
+      - "${PLATFORM_DB_PORT:-5432}:5432"
+
+  platform-seaweedfs-s3:
+    ports:
+      - "${PLATFORM_SEAWEEDFS_PORT:-8333}:8333"
+
+  platform-knowledge-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/knowledge-worker.js",
+      ]
+    environment:
+      NODE_ENV: development
+    volumes:
+      - ./systems/platform/api:/usr/src/app/systems/platform/api
+
+  platform-scraping-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/scraping-worker.js",
+      ]
+    environment:
+      NODE_ENV: development
+      FIRECRAWL_BASE_URL: ${FIRECRAWL_BASE_URL:-http://host.docker.internal:13002}
+    volumes:
+      - ./systems/platform/api:/usr/src/app/systems/platform/api
+
+  platform-attachment-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/attachment-worker.js",
+      ]
+    environment:
+      NODE_ENV: development
+      LIGHTRAG_ADAPTER_URL: ${LIGHTRAG_ADAPTER_URL:-http://host.docker.internal:19621}
+      LIGHTRAG_SERVICE_TOKEN: ${LIGHTRAG_SERVICE_TOKEN:-}
+      LIGHTRAG_SIGNING_SECRET: ${LIGHTRAG_SIGNING_SECRET:-}
+    volumes:
+      - ./systems/platform/api:/usr/src/app/systems/platform/api
+
+  ppid-mcp-server:
+    build:
+      target: development
+    command:
+      - sh
+      - -c
+      - npm run dev --workspace @gemastik/ppid-mcp-server
+    ports:
+      - "${PPID_MCP_PORT:-8001}:8001"
+    environment:
+      PPID_MCP_PORT: 8001
+      PPID_MCP_ACCESS_TOKEN: ${PPID_MCP_ACCESS_TOKEN:?Set PPID_MCP_ACCESS_TOKEN (minimum 32 characters)}
+      PPID_MCP_ACCESS_TOKEN_NEXT: ${PPID_MCP_ACCESS_TOKEN_NEXT:-}
+      PPID_MCP_REQUEST_TIMEOUT_MS: ${PPID_MCP_REQUEST_TIMEOUT_MS:-30000}
+      PPID_MCP_SHUTDOWN_GRACE_MS: ${PPID_MCP_SHUTDOWN_GRACE_MS:-10000}
+      PPID_MCP_RATE_LIMIT_PER_MINUTE: ${PPID_MCP_RATE_LIMIT_PER_MINUTE:-60}
+      PPID_MCP_ALLOWED_ORIGINS: ${PPID_MCP_ALLOWED_ORIGINS:-}
+      PPID_API_INTERNAL_URL: http://ppid-api:8000
+      PPID_INTEGRATION_TOKEN: ${PPID_INTEGRATION_TOKEN:?Set PPID_INTEGRATION_TOKEN (minimum 32 characters)}
+      PPID_INTEGRATION_CONTRACT_PATH: /usr/src/app/systems/ppid/contracts/ppid-integration-v1.json
+    volumes:
+      - ./systems/ppid/mcp-server:/usr/src/app/systems/ppid/mcp-server
+      - ./systems/ppid/contracts:/usr/src/app/systems/ppid/contracts
+      - ppid_mcp_node_modules:/usr/src/app/node_modules
+
+  ppid-db:
+    ports:
+      - "${PPID_DB_PORT:-5433}:5432"
+
+  ppid-api:
+    build:
+      target: development
+    command:
+      - sh
+      - -c
+      - >-
+        npm run migration:run --workspace @gemastik/ppid-api &&
+        npm run bootstrap --workspace @gemastik/ppid-api &&
+        npm run dev --workspace @gemastik/ppid-api
+    environment:
+      NODE_ENV: development
+      ENVIRONMENT: development
+      DATABASE_URL: postgres://${PPID_POSTGRES_USER:-ppid}:${PPID_POSTGRES_PASSWORD:?Set PPID_POSTGRES_PASSWORD}@ppid-db:5432/${PPID_POSTGRES_DB:-ppid}
+      DATABASE_SSL: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:8000}
+      COOKIE_SECURE: "false"
+      COOKIE_SAMESITE: strict
+      UPLOAD_DIR: /app/uploads
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./systems/ppid/api:/usr/src/app/systems/ppid/api
+      - ppid_api_node_modules:/usr/src/app/node_modules
+      - ppid_uploads_dev:/app/uploads
+
+  ppid-web:
+    build:
+      target: development
+    ports: !override
+      - "5173:5173"
+    environment:
+      VITE_API_PROXY_TARGET: http://ppid-api:8000
+    volumes:
+      - ./systems/ppid/web:/app/systems/ppid/web
+      - ppid_web_node_modules:/app/systems/ppid/web/node_modules
+
+  dukcapil-api:
+    build:
+      target: development
+    environment:
+      DATABASE_URL: sqlite:////app/dukcapil.db
+      DUKCAPIL_INTEGRATION_TOKEN: ${DUKCAPIL_INTEGRATION_TOKEN:-local-dukcapil-integration-token-32-chars}
+      DUKCAPIL_ADMIN_USERNAME: ${DUKCAPIL_ADMIN_USERNAME:-admin}
+      DUKCAPIL_ADMIN_PASSWORD: ${DUKCAPIL_ADMIN_PASSWORD:-local-dukcapil-admin-password}
+      DUKCAPIL_SESSION_SECRET: ${DUKCAPIL_SESSION_SECRET:-local-dukcapil-session-secret-32-chars}
+      DUKCAPIL_SESSION_EXPIRE_MINUTES: ${DUKCAPIL_SESSION_EXPIRE_MINUTES:-480}
+      DUKCAPIL_COOKIE_SECURE: ${DUKCAPIL_COOKIE_SECURE:-false}
+      DUKCAPIL_COOKIE_SAMESITE: ${DUKCAPIL_COOKIE_SAMESITE:-lax}
+      DUKCAPIL_COOKIE_DOMAIN: ${DUKCAPIL_COOKIE_DOMAIN:-}
+      DUKCAPIL_ADMIN_ORIGINS: ${DUKCAPIL_ADMIN_ORIGINS:-http://localhost:5175}
+      DUKCAPIL_LOGIN_RATE_LIMIT_PER_MINUTE: ${DUKCAPIL_LOGIN_RATE_LIMIT_PER_MINUTE:-10}
+    ports:
+      - "8100:8000"
+    volumes:
+      - ./systems/dukcapil/api:/app
+
+  dukcapil-mcp-server:
+    build:
+      target: development
+    ports:
+      - "${DUKCAPIL_MCP_PORT:-8101}:8101"
+    environment:
+      DUKCAPIL_MCP_PORT: 8101
+      DUKCAPIL_MCP_ACCESS_TOKEN: ${DUKCAPIL_MCP_ACCESS_TOKEN:-local-dukcapil-mcp-token-32-characters}
+      DUKCAPIL_MCP_ACCESS_TOKEN_NEXT: ${DUKCAPIL_MCP_ACCESS_TOKEN_NEXT:-}
+      DUKCAPIL_MCP_REQUEST_TIMEOUT_MS: ${DUKCAPIL_MCP_REQUEST_TIMEOUT_MS:-30000}
+      DUKCAPIL_MCP_SHUTDOWN_GRACE_MS: ${DUKCAPIL_MCP_SHUTDOWN_GRACE_MS:-10000}
+      DUKCAPIL_MCP_RATE_LIMIT_PER_MINUTE: ${DUKCAPIL_MCP_RATE_LIMIT_PER_MINUTE:-60}
+      DUKCAPIL_MCP_ALLOWED_ORIGINS: ${DUKCAPIL_MCP_ALLOWED_ORIGINS:-}
+      DUKCAPIL_API_INTERNAL_URL: http://dukcapil-api:8000
+      DUKCAPIL_INTEGRATION_TOKEN: ${DUKCAPIL_INTEGRATION_TOKEN:-local-dukcapil-integration-token-32-chars}
+    volumes:
+      - ./systems/dukcapil/mcp-server:/usr/src/app/systems/dukcapil/mcp-server
+      - dukcapil_mcp_node_modules:/usr/src/app/node_modules
+
+  dpmptsp-api:
+    build:
+      target: development
+    environment:
+      DATABASE_URL: sqlite:////data/dpmptsp.db
+      DPMPTSP_INTEGRATION_TOKEN: ${DPMPTSP_INTEGRATION_TOKEN:-local-dpmptsp-integration-token-32-chars}
+      DPMPTSP_ADMIN_USERNAME: ${DPMPTSP_ADMIN_USERNAME:-admin}
+      DPMPTSP_ADMIN_PASSWORD: ${DPMPTSP_ADMIN_PASSWORD:-local-dpmptsp-admin-password}
+      DPMPTSP_SESSION_SECRET: ${DPMPTSP_SESSION_SECRET:-local-dpmptsp-session-secret-32-chars}
+      DPMPTSP_SESSION_EXPIRE_MINUTES: ${DPMPTSP_SESSION_EXPIRE_MINUTES:-480}
+      DPMPTSP_COOKIE_SECURE: ${DPMPTSP_COOKIE_SECURE:-false}
+      DPMPTSP_COOKIE_SAMESITE: ${DPMPTSP_COOKIE_SAMESITE:-lax}
+      DPMPTSP_COOKIE_DOMAIN: ${DPMPTSP_COOKIE_DOMAIN:-}
+      DPMPTSP_ADMIN_ORIGINS: ${DPMPTSP_ADMIN_ORIGINS:-http://localhost:5176}
+      DPMPTSP_LOGIN_RATE_LIMIT_PER_MINUTE: ${DPMPTSP_LOGIN_RATE_LIMIT_PER_MINUTE:-10}
+    ports:
+      - "8200:8000"
+    volumes:
+      - ./systems/dpmptsp/api:/usr/src/app/systems/dpmptsp/api
+      - dpmptsp_api_node_modules:/usr/src/app/node_modules
+
+  dpmptsp-mcp-server:
+    build:
+      target: development
+    ports:
+      - "${DPMPTSP_MCP_PORT:-8201}:8201"
+    environment:
+      DPMPTSP_MCP_PORT: 8201
+      DPMPTSP_MCP_ACCESS_TOKEN: ${DPMPTSP_MCP_ACCESS_TOKEN:-local-dpmptsp-mcp-token-32-characters}
+      DPMPTSP_MCP_ACCESS_TOKEN_NEXT: ${DPMPTSP_MCP_ACCESS_TOKEN_NEXT:-}
+      DPMPTSP_MCP_REQUEST_TIMEOUT_MS: ${DPMPTSP_MCP_REQUEST_TIMEOUT_MS:-30000}
+      DPMPTSP_MCP_SHUTDOWN_GRACE_MS: ${DPMPTSP_MCP_SHUTDOWN_GRACE_MS:-10000}
+      DPMPTSP_MCP_RATE_LIMIT_PER_MINUTE: ${DPMPTSP_MCP_RATE_LIMIT_PER_MINUTE:-60}
+      DPMPTSP_MCP_ALLOWED_ORIGINS: ${DPMPTSP_MCP_ALLOWED_ORIGINS:-}
+      DPMPTSP_API_INTERNAL_URL: http://dpmptsp-api:8000
+      DPMPTSP_INTEGRATION_TOKEN: ${DPMPTSP_INTEGRATION_TOKEN:-local-dpmptsp-integration-token-32-chars}
+    volumes:
+      - ./systems/dpmptsp/mcp-server:/usr/src/app/systems/dpmptsp/mcp-server
+      - dpmptsp_mcp_node_modules:/usr/src/app/node_modules
+
+volumes:
+  platform_api_node_modules:
+  platform_web_node_modules:
+  platform_web_next:
+  ppid_api_node_modules:
+  ppid_mcp_node_modules:
+  ppid_uploads_dev:
+  ppid_web_node_modules:
+  dukcapil_mcp_node_modules:
+  dpmptsp_api_node_modules:
+  dpmptsp_mcp_node_modules:

@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "dockerImages": {
+    "postgres:16.16-bookworm": "sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa",
+    "python:3.13.18-slim-trixie": "sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f",
+    "vllm/vllm-openai:v0.35.0": "sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56"
+  },
+  "sourceRevisions": {
+    "apache/age": "2db2f060c4c9265a14d40f007eb8c56febf31e4c",
+    "HKUDS/LightRAG": "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc",
+    "opendatalab/MinerU": "6aeea477fabe8fc294315d63810bb41d49049ea2",
+    "pgvector/pgvector": "159b79aaad5983fb7459c1e3df2897fbb2d11788"
+  },
+  "pythonPackages": {
+    "lightrag-hku": {
+      "version": "1.5.5",
+      "wheelSha256": "6e6fa0cc1048a6c084f04a4ab2b3ac7f48e0630dd3efe8d7d1d45c0484213713",
+      "sdistSha256": "a77e1c59d97f8d74e4f070a2ac7fcfa3ac3cc4c55161c7c1ce31379521053aa0"
+    },
+    "mineru": {
+      "version": "4.4.6",
+      "wheelSha256": "d2a19786738fc8c5adb14e600ad84c38cd13c0443daa8a94b4f97a7adfc8f855"
+    },
+    "vllm": {
+      "version": "0.35.0",
+      "wheelSha256": "c1d271311e83a8272ef2b596f28f1145599dde26acdcc38046bb306fc762475b"
+    }
+  },
+  "lightrag": {
+    "version": "1.5.5",
+    "tagCommit": "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc",
+    "patch": "patches/lightrag-1.5.5-mineru-http-client.patch"
+  },
+  "ollama": {
+    "bge-m3:latest": {
+      "digest": "7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab",
+      "size": 1157672605
+    },
+    "gemma4:26b": {
+      "digest": "001e5dafc3c77684c2307ebc6ab8e336e10c9b18eca52acf547d72fc83c3ca8c",
+      "size": 18731025629
+    }
+  },
+  "mineru": {
+    "version": "4.4.6",
+    "vllmVersion": "0.35.0",
+    "opendatalab/MinerU-4_models_torch": "27bffb795f8e3f15c320c6fc6e52f3f48f91a526",
+    "files": {
+      "Layout/PP-DocLayoutV2/config.json": {
+        "bytes": 3787,
+        "sha256": "18a696b54c64c4fa582afcd3a41407c4b65a99dc7ab187ad2fed8af8e4128ad8"
+      },
+      "Layout/PP-DocLayoutV2/inference.yml": {
+        "bytes": 1482,
+        "sha256": "93100e0fb2cd76b9d246a853deea85e191d8333b2cfca7be76e82e4c4ebfa819"
+      },
+      "Layout/PP-DocLayoutV2/model.safetensors": {
+        "bytes": 214798436,
+        "sha256": "e60f3725aeedc88fd319416ef166bda79171a41516a301c27cab9132dc2739d2"
+      },
+      "Layout/PP-DocLayoutV2/preprocessor_config.json": {
+        "bytes": 575,
+        "sha256": "56281a70c931a291dcaf653605fb4df713fd823f65e939aecd6005c26346a103"
+      },
+      "MFR/pp_formulanet_plus_m/PP-FormulaNet_plus-M.pth": {
+        "bytes": 617465525,
+        "sha256": "bd9d40fd9c7759805e93cb54f14f5e91448a80b14aadc2bfb25c4c948b2974e8"
+      },
+      "MFR/pp_formulanet_plus_m/PP-FormulaNet_plus-M_inference.yml": {
+        "bytes": 2243888,
+        "sha256": "e57ba132b657d08d52d6c19bee94f1eefe12190fddc23e9b1f6a54b8f31e051f"
+      },
+      "OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors": {
+        "bytes": 21204736,
+        "sha256": "f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642"
+      },
+      "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors": {
+        "bytes": 1786412,
+        "sha256": "cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16"
+      },
+      "OCR/paddleocr/seal_PP-OCRv4_det_infer.pth": {
+        "bytes": 14506268,
+        "sha256": "a7777ca66448ab90948ce5a3257e4c959d6eacf0489fbadd5133dbe8f89662ae"
+      },
+      "Table/PP-LCNet_x1_0_table_cls.onnx": {
+        "bytes": 6776877,
+        "sha256": "c84bf1d79c1c74d534b5b12adb14dd12151c42f7ae3e4be4f1042b830f80b949"
+      },
+      "Table/slanet-plus.onnx": {
+        "bytes": 7758650,
+        "sha256": "f74953de6868a1da7117407ef3a51ff877a97bad72e9368a857c8c274e1f5d69"
+      },
+      "Table/unet.onnx": {
+        "bytes": 8335007,
+        "sha256": "0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20"
+      }
+    }
+  },
+  "reranker": {
+    "repository": "https://huggingface.co/BAAI/bge-reranker-v2-m3",
+    "revision": "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
+  },
+  "runtimeProfile": {
+    "roles": {
+      "extract": {
+        "model": "gemma4:26b",
+        "thinking": false,
+        "contextTokens": 8192,
+        "maxOutputTokens": 768,
+        "concurrency": 1
+      },
+      "query": {
+        "model": "gemma4:26b",
+        "thinking": true,
+        "contextTokens": 32768,
+        "maxOutputTokens": 4096
+      },
+      "keyword": {
+        "model": "gemma4:26b",
+        "thinking": false,
+        "contextTokens": 8192,
+        "maxOutputTokens": 512
+      },
+      "vlm": {
+        "model": "gemma4:26b",
+        "thinking": false,
+        "contextTokens": 8192,
+        "maxOutputTokens": 1024,
+        "concurrency": 1
+      }
+    },
+    "embedding": {
+      "model": "bge-m3",
+      "dimensions": 1024
+    },
+    "reranker": {
+      "model": "BAAI/bge-reranker-v2-m3",
+      "gpuMemoryUtilization": 0.2
+    },
+    "mineru": {
+      "backend": "pipeline",
+      "tier": "basic",
+      "smallBackend": "torch",
+      "device": "cuda",
+      "imageAnalysis": false,
+      "table": true,
+      "formula": true
+    },
+    "gpuDeviceId": "1",
+    "vlmProcessEnable": false
+  }
+}

@@ -1,0 +1,16 @@
+name: Tolak PR ke main
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+permissions: {}
+jobs:
+  reject-main-pr:
+    name: reject-main-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Tolak PR langsung ke main
+        run: |
+          echo "::error::PR biasa ke main ditolak; ajukan PR ke staging." >&2
+          exit 1

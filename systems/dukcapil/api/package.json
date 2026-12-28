@@ -1,0 +1,52 @@
+{
+  "name": "@gemastik/dukcapil-api",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Sistem Dukcapil Bojonegoro NestJS API with SQLite storage",
+  "scripts": {
+    "dev": "nest start --watch",
+    "build": "nest build",
+    "start": "node dist/main.js",
+    "start:prod": "node dist/main.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run",
+    "migration:run": "tsx src/database/run-migrations.ts",
+    "test:unit": "vitest run test/admin.test.ts test/auth.test.ts test/migrations.test.ts test/services.test.ts",
+    "test:integration": "vitest run test/integration.test.ts"
+  },
+  "dependencies": {
+    "@nestjs/common": "11.2.14",
+    "@nestjs/config": "4.0.4",
+    "@nestjs/core": "11.2.14",
+    "@nestjs/platform-express": "11.2.14",
+    "@nestjs/typeorm": "11.0.3",
+    "bcryptjs": "3.0.3",
+    "better-sqlite3": "13.2.0",
+    "class-transformer": "0.5.1",
+    "class-validator": "0.14.3",
+    "cookie-parser": "1.4.7",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "typeorm": "1.1.4",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@nestjs/cli": "12.0.15",
+    "@nestjs/testing": "11.2.14",
+    "@types/better-sqlite3": "9.6.0",
+    "@types/cookie-parser": "1.4.10",
+    "@types/express": "5.0.6",
+    "@types/node": "22.20.8",
+    "@types/supertest": "6.0.3",
+    "eslint": "10.17.0",
+    "supertest": "7.2.2",
+    "tsx": "4.23.1",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12",
+    "express": "5.3.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

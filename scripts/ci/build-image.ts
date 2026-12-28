@@ -1,0 +1,438 @@
+import { spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { writeBuildCacheMetadata } from "../ephemeral-staging/cache.ts";
+import { resolveBaseImageReference, validateBaseImageReference } from "./trivy-policy.ts";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export type CacheBackend = "gha" | "registry" | "buildkit" | "server" | "none";
+
+export interface BuildOptions {
+  matrixJson: string;
+  tag: string;
+  sha?: string | undefined;
+  cacheTo?: string | undefined;
+  cacheBackend: CacheBackend;
+  cacheRef?: string | undefined;
+  cacheDir?: string | undefined;
+  cacheFromDir?: string | undefined;
+  metadataOutput?: string | undefined;
+  runId?: string | undefined;
+  runAttempt?: string | undefined;
+  imageId?: string | undefined;
+}
+
+export interface Matrix {
+  target: string;
+  dockerfile: string;
+  args: Record<string, unknown>;
+  platform: string;
+  slug: string;
+  context: string;
+  services: string;
+}
+
+const CACHE_BACKEND_ALIASES: Record<string, CacheBackend> = {
+  gha: "gha",
+  github: "gha",
+  "github-actions": "gha",
+  registry: "registry",
+  "oci-registry": "registry",
+  buildkit: "buildkit",
+  local: "buildkit",
+  server: "server",
+  ephemeral: "server",
+  none: "none",
+  off: "none",
+};
+
+const SECRET_BUILD_ARG_KEY =
+  /(?:^|_)(?:SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY|SESSION_SECRET|SESSION_KEY)(?:_|$)/i;
+const TEST_BUILD_ARG_KEY =
+  /(?:^|_)(?:TEST|TESTING|E2E|PLAYWRIGHT|VITEST|PYTEST|MOCK|FIXTURE)(?:_|$)/i;
+const SECRET_VALUE_PATTERN =
+  /-----BEGIN [A-Z ]+PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b/;
+
+export function normalizeCacheBackend(value: string): CacheBackend {
+  const normalized = CACHE_BACKEND_ALIASES[value.trim().toLowerCase()];
+  if (!normalized) throw new Error(`Backend cache tidak dikenal: ${value}`);
+  return normalized;
+}
+
+export function validateCacheReference(value: string): string {
+  const reference = value.trim();
+  if (
+    !reference ||
+    /\s/.test(reference) ||
+    reference.includes("://") ||
+    reference.includes("@") ||
+    reference.includes("?") ||
+    reference.includes("#") ||
+    reference.includes("\\") ||
+    reference.split("/").some((part) => part === "" || part === "." || part === "..")
+  ) {
+    throw new Error(`Referensi cache registry tidak valid: ${value}`);
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(reference)) {
+    throw new Error(`Referensi cache registry tidak valid: ${value}`);
+  }
+  return reference;
+}
+
+export function validateBuildArgs(args: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  for (const [key, rawValue] of Object.entries(args)) {
+    if (typeof rawValue !== "string" || rawValue === "" || rawValue.startsWith("${")) continue;
+    if (SECRET_BUILD_ARG_KEY.test(key)) {
+      errors.push(`Build arg berpotensi rahasia tidak diizinkan: ${key}`);
+    }
+    if (SECRET_VALUE_PATTERN.test(rawValue)) {
+      errors.push(`Nilai build arg berpotensi rahasia tidak diizinkan: ${key}`);
+    }
+    if (
+      TEST_BUILD_ARG_KEY.test(key) &&
+      !["false", "0", "off", "no"].includes(rawValue.trim().toLowerCase())
+    ) {
+      errors.push(`Build arg mode pengujian tidak diizinkan masuk image: ${key}`);
+    }
+  }
+  return errors;
+}
+
+export function parseArgs(argv: string[]): BuildOptions {
+  const options: {
+    matrixJson?: string | undefined;
+    tag?: string | undefined;
+    sha?: string | undefined;
+    cacheTo?: string | undefined;
+    cacheBackend?: string | undefined;
+    cacheRef?: string | undefined;
+    cacheDir?: string | undefined;
+    cacheFromDir?: string | undefined;
+    metadataOutput?: string | undefined;
+    runId?: string | undefined;
+    runAttempt?: string | undefined;
+    imageId?: string | undefined;
+  } = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--matrix-json") options.matrixJson = argv[++index];
+    else if (arg === "--tag") options.tag = argv[++index];
+    else if (arg === "--sha") options.sha = argv[++index];
+    else if (arg === "--cache-to") options.cacheTo = argv[++index];
+    else if (arg === "--cache-backend") options.cacheBackend = argv[++index];
+    else if (arg === "--cache-ref") options.cacheRef = argv[++index];
+    else if (arg === "--cache-dir") options.cacheDir = argv[++index];
+    else if (arg === "--cache-from-dir") options.cacheFromDir = argv[++index];
+    else if (arg === "--metadata-output" || arg === "--metadata-file") {
+      options.metadataOutput = argv[++index];
+    } else if (arg === "--run-id") options.runId = argv[++index];
+    else if (arg === "--run-attempt") options.runAttempt = argv[++index];
+    else if (arg === "--image-id") options.imageId = argv[++index];
+    else throw new Error(`Argumen tidak dikenal: ${String(arg)}`);
+  }
+  if (!options.matrixJson || !options.tag) {
+    throw new Error("--matrix-json dan --tag wajib diisi");
+  }
+  const backendRaw =
+    options.cacheBackend ??
+    process.env["EPHEMERAL_STAGING_CACHE_BACKEND"] ??
+    process.env["CI_CACHE_BACKEND"] ??
+    "gha";
+  return {
+    ...options,
+    matrixJson: options.matrixJson,
+    tag: options.tag,
+    cacheBackend: normalizeCacheBackend(backendRaw),
+  };
+}
+
+export function parseMatrix(json: string): Matrix {
+  const raw: unknown = JSON.parse(json);
+  if (!isRecord(raw)) throw new Error("Matrix build tidak valid");
+  const target = typeof raw["target"] === "string" ? raw["target"] : "";
+  const dockerfile = raw["dockerfile"];
+  if (typeof dockerfile !== "string" || !dockerfile) {
+    throw new Error("Matrix build tidak memiliki dockerfile");
+  }
+  const rawArgs = raw["args"];
+  let args: Record<string, unknown> = {};
+  if (typeof rawArgs === "string" && rawArgs) {
+    const parsed: unknown = JSON.parse(rawArgs);
+    if (!isRecord(parsed)) throw new Error("Argumen build matrix tidak valid");
+    args = parsed;
+  }
+  const platform =
+    typeof raw["platform"] === "string" && raw["platform"] ? raw["platform"] : "linux/amd64";
+  const slug = typeof raw["slug"] === "string" ? raw["slug"] : "";
+  const context = typeof raw["context"] === "string" && raw["context"] ? raw["context"] : ".";
+  const services = typeof raw["services"] === "string" ? raw["services"] : "";
+  return {
+    target: target === "final" ? "" : target,
+    dockerfile,
+    args,
+    platform,
+    slug,
+    context,
+    services,
+  };
+}
+
+function sanitizeFileSlug(value: string): string {
+  return value
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase()
+    .slice(0, 80);
+}
+
+export interface CachePlan {
+  cacheArgs: string[];
+  exportDir?: string | undefined;
+  metadataPath?: string | undefined;
+}
+
+export function planCache(options: BuildOptions, matrix: Matrix, scope: string): CachePlan {
+  const cacheArgs: string[] = [];
+  let exportDir: string | undefined;
+  let metadataPath = options.metadataOutput;
+  const writeToCache = options.cacheTo !== "false";
+  const targetSlug =
+    matrix.slug ||
+    sanitizeFileSlug(`${matrix.dockerfile}-${matrix.target || "final"}-${matrix.platform}`);
+  if (options.cacheBackend === "gha") {
+    cacheArgs.push("--cache-from", `type=gha,scope=${scope}`);
+    if (writeToCache) cacheArgs.push("--cache-to", `type=gha,scope=${scope},mode=max`);
+  } else if (options.cacheBackend === "registry") {
+    const reference = options.cacheRef ? validateCacheReference(options.cacheRef) : "";
+    if (!reference) {
+      throw new Error("--cache-ref wajib untuk backend cache registry");
+    }
+    cacheArgs.push("--cache-from", `type=registry,ref=${reference}`);
+    if (writeToCache) {
+      cacheArgs.push(
+        "--cache-to",
+        `type=registry,ref=${reference},mode=max,image-manifest=true,oci-mediatypes=true`,
+      );
+    }
+  } else if (options.cacheBackend === "buildkit" || options.cacheBackend === "server") {
+    if (options.cacheBackend === "server") {
+      if (!options.cacheRef) {
+        throw new Error("--cache-ref wajib untuk backend cache server (registry lokal)");
+      }
+      const reference = validateCacheReference(options.cacheRef);
+      cacheArgs.push("--cache-from", `type=registry,ref=${reference}`);
+    }
+    if (options.cacheFromDir) {
+      cacheArgs.push("--cache-from", `type=local,src=${path.resolve(options.cacheFromDir)}`);
+    }
+    if (!options.cacheDir) {
+      throw new Error(
+        `--cache-dir wajib untuk backend cache ${options.cacheBackend} (area karantina run)`,
+      );
+    }
+    const quarantineRoot = path.resolve(options.cacheDir);
+    const exportName = `${targetSlug}-${matrix.platform.replace(/\//g, "-")}`;
+    exportDir = path.join(quarantineRoot, exportName);
+    if (writeToCache) {
+      cacheArgs.push("--cache-to", `type=local,dest=${exportDir},mode=max`);
+    }
+    if (!metadataPath) {
+      metadataPath = path.join(quarantineRoot, `${exportName}.build-cache.json`);
+    }
+  } else {
+  }
+  return {
+    cacheArgs,
+    ...(exportDir ? { exportDir } : {}),
+    ...(metadataPath ? { metadataPath: path.resolve(metadataPath) } : {}),
+  };
+}
+
+export function dockerBuildArgs(
+  options: BuildOptions,
+  matrix: Matrix,
+): { args: string[]; cache: CachePlan; scope: string } {
+  const target = matrix.target;
+  const platform = matrix.platform;
+  const scope = `gemastik-${matrix.slug}-${platform.replace(/\//g, "-")}`;
+  const cache = planCache(options, matrix, scope);
+  const args = [
+    "buildx",
+    "build",
+    "--pull",
+    "--load",
+    "--platform",
+    platform,
+    "--file",
+    matrix.dockerfile,
+  ];
+  if (target) args.push("--target", target);
+  for (const [key, value] of Object.entries(matrix.args)) {
+    if (typeof value !== "string" || value.startsWith("${") || value === "") continue;
+    args.push("--build-arg", `${key}=${value}`);
+  }
+  args.push(...cache.cacheArgs);
+  args.push("--tag", options.tag, matrix.context);
+  return { args, cache, scope };
+}
+
+export function resolveImageId(options: BuildOptions): string | undefined {
+  if (options.imageId) return options.imageId;
+  const result = spawnSync("docker", ["image", "inspect", "--format", "{{.Id}}", options.tag], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.status !== 0) return undefined;
+  const digest = result.stdout.trim();
+  return /^sha256:[0-9a-f]{64}$/.test(digest) ? digest : undefined;
+}
+
+function writeMetadataForBuild(options: {
+  options: BuildOptions;
+  matrix: Matrix;
+  cache: CachePlan;
+  status: "success" | "failed";
+  error?: string | undefined;
+}): void {
+  if (!options.cache.metadataPath) return;
+  const sha = options.options.sha;
+  if (!sha || !/^[0-9a-f]{40}$/.test(sha)) {
+    throw new Error("--sha penuh wajib untuk menulis metadata cache build");
+  }
+  const imageDigest =
+    options.options.imageId ??
+    (options.status === "success" ? resolveImageId(options.options) : undefined) ??
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+  const target = options.matrix.target || "final";
+  const metadataPath = options.cache.metadataPath;
+  writeBuildCacheMetadata({
+    metadataPath,
+    status: options.status,
+    provenance: {
+      runId: options.options.runId ?? process.env["GITHUB_RUN_ID"] ?? "local",
+      runAttempt: options.options.runAttempt ?? process.env["GITHUB_RUN_ATTEMPT"] ?? "1",
+      sha,
+      target: {
+        id: `${options.matrix.dockerfile}#${target}`,
+        dockerfile: options.matrix.dockerfile,
+        target,
+        platform: options.matrix.platform,
+        slug: options.matrix.slug || sanitizeFileSlug(options.matrix.dockerfile),
+      },
+      imageTag: options.options.tag,
+      imageDigest,
+      cacheBackend: options.options.cacheBackend,
+      ...(options.options.cacheRef ? { cacheRef: options.options.cacheRef } : {}),
+    },
+    ...(options.status === "success" &&
+    options.cache.exportDir &&
+    existsSync(options.cache.exportDir)
+      ? { exportDir: options.cache.exportDir }
+      : {}),
+    ...(options.error ? { error: options.error } : {}),
+  });
+}
+
+function main(): void {
+  const options = parseArgs(process.argv.slice(2));
+  const matrix = parseMatrix(options.matrixJson);
+  const target = matrix.target;
+  const baseImage = resolveBaseImageReference(readFileSync(matrix.dockerfile, "utf8"), target);
+  const baseErrors = validateBaseImageReference(baseImage);
+  if (baseErrors.length > 0) throw new Error(`Base image tidak valid: ${baseErrors.join("; ")}`);
+  const argErrors = validateBuildArgs(matrix.args);
+  if (argErrors.length > 0) throw new Error(argErrors.join("; "));
+  console.log(`Base image terverifikasi (tag versi spesifik + digest): ${baseImage}`);
+  const built = dockerBuildArgs(options, matrix);
+  const platform = matrix.platform;
+  const scope = built.scope;
+  const cache = built.cache;
+  const cacheDescription =
+    options.cacheBackend === "gha"
+      ? `gha:${scope}`
+      : options.cacheBackend === "registry"
+        ? `registry:${options.cacheRef ?? ""}`
+        : options.cacheBackend === "none"
+          ? "none"
+          : `${options.cacheBackend}:${cache.exportDir ?? "kutipan-karantina"}`;
+  const started = Date.now();
+  console.log(
+    `Build SHA=${options.sha ?? "local"} target=${matrix.dockerfile}#${target || "final"} layanan=${matrix.services} platform=${platform} cache=${cacheDescription}`,
+  );
+  const result = spawnSync("docker", built.args, {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    stdio: "inherit",
+  });
+  const durationMs = Date.now() - started;
+  let ok = result.status === 0;
+  let buildError: string | undefined;
+  if (!ok) buildError = `kode ${String(result.status ?? "unknown")}`;
+  if (ok && (options.cacheBackend === "server" || options.cacheBackend === "buildkit")) {
+    if (cache.exportDir && !existsSync(cache.exportDir)) {
+      console.warn(
+        `[ci] ekspor cache BuildKit tidak ditemukan di area karantina: ${cache.exportDir}`,
+      );
+    }
+  }
+  if (ok && cache.metadataPath) {
+    try {
+      writeMetadataForBuild({ options, matrix, cache, status: "success" });
+    } catch (error) {
+      ok = false;
+      buildError = error instanceof Error ? error.message : String(error);
+      console.error(`[ci] gagal menulis metadata cache build: ${buildError}`);
+    }
+  } else if (!ok && cache.metadataPath && options.sha && /^[0-9a-f]{40}$/.test(options.sha)) {
+    try {
+      writeMetadataForBuild({
+        options,
+        matrix,
+        cache,
+        status: "failed",
+        error: buildError,
+      });
+    } catch (error) {
+      console.error(
+        `[ci] gagal menulis metadata cache build gagal: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  console.log(
+    `[ci] build ${matrix.dockerfile}#${target || "final"}: ${ok ? "passed" : "failed"}, ${String(durationMs)} ms`,
+  );
+  const summaryFile = process.env["GITHUB_STEP_SUMMARY"];
+  if (summaryFile) {
+    const line = `| ${matrix.dockerfile}#${target || "final"} | ${matrix.services} | ${ok ? "berhasil" : "gagal"} | ${String(durationMs)} ms |\n`;
+    if (!process.env["CI_BUILD_HEADER_WRITTEN"]) {
+      appendFileSync(
+        summaryFile,
+        "| Target | Layanan | Hasil | Waktu |\n| --- | --- | --- | ---: |\n",
+      );
+    }
+    appendFileSync(summaryFile, line);
+  }
+  if (!ok) {
+    const targetLabel = `${matrix.dockerfile}#${target || "final"}`;
+    console.error(
+      `::error title=Build image gagal::SHA=${options.sha ?? "unknown"} target=${targetLabel} layanan=${matrix.services} platform=${platform} kode=${String(result.status ?? "unknown")} ${buildError ?? ""}`.trim(),
+    );
+    process.exitCode = 1;
+  }
+  void scope;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}

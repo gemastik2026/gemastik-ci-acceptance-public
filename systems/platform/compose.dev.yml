@@ -1,0 +1,84 @@
+name: platform
+
+services:
+  platform-db:
+    ports:
+      - "${PLATFORM_DB_PORT:-5432}:5432"
+
+  platform-seaweedfs-s3:
+    ports:
+      - "${PLATFORM_SEAWEEDFS_PORT:-8333}:8333"
+
+  platform-api:
+    build:
+      target: base
+    command:
+      - sh
+      - -c
+      - >-
+        npm run migration:run --workspace @gemastik/platform-api &&
+        npm run bootstrap --workspace @gemastik/platform-api &&
+        npm run dev --workspace @gemastik/platform-api
+    environment:
+      NODE_ENV: development
+      DATABASE_SSL: "false"
+    volumes:
+      - ./api:/usr/src/app/systems/platform/api
+      - platform_api_node_modules:/usr/src/app/node_modules
+
+  platform-knowledge-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/knowledge-worker.js",
+      ]
+    volumes:
+      - ./api:/usr/src/app/systems/platform/api
+
+  platform-attachment-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/attachment-worker.js",
+      ]
+    volumes:
+      - ./api:/usr/src/app/systems/platform/api
+
+  platform-scraping-worker:
+    build:
+      target: base
+    command:
+      [
+        "sh",
+        "-c",
+        "npm run build --workspace @gemastik/platform-api && node systems/platform/api/dist/workers/scraping-worker.js",
+      ]
+    volumes:
+      - ./api:/usr/src/app/systems/platform/api
+
+  platform-web:
+    build:
+      target: development
+    user: "${PLATFORM_UID:-1000}:${PLATFORM_GID:-1000}"
+    environment:
+      NODE_ENV: development
+      WATCHPACK_POLLING: "true"
+    volumes:
+      - ./web:/usr/src/app/systems/platform/web
+      - platform_web_node_modules:/usr/src/app/node_modules
+      - type: volume
+        source: platform_web_next
+        target: /usr/src/app/systems/platform/web/.next
+        volume:
+          nocopy: true
+
+volumes:
+  platform_api_node_modules:
+  platform_web_node_modules:
+  platform_web_next:

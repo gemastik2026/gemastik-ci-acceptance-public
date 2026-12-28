@@ -1,0 +1,63 @@
+line-length = 100
+target-version = "py313"
+
+[lint]
+select = ["ALL"]
+ignore = [
+  "D203",
+  "D213",
+  "ARG001",
+  "ARG002",
+  "ASYNC110",
+  "C901",
+  "COM812",
+  "D100",
+  "D101",
+  "D102",
+  "D103",
+  "D104",
+  "D107",
+  "E501",
+  "EM101",
+  "EM102",
+  "FBT001",
+  "FBT002",
+  "FBT003",
+  "FLY002",
+  "INP001",
+  "N806",
+  "N815",
+  "N818",
+  "PLC0415",
+  "PLR0912",
+  "PLR0913",
+  "PLR0915",
+  "PLR2004",
+  "PTH101",
+  "PTH103",
+  "PTH105",
+  "PTH108",
+  "PTH115",
+  "PTH118",
+  "PTH119",
+  "PTH123",
+  "RUF001",
+  "SIM105",
+  "SIM115",
+  "SIM117",
+  "SLF001",
+  "T201",
+  "TC003",
+  "TRY003",
+  "TRY004",
+  "TRY300",
+  "TRY301",
+]
+
+[lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+"app/dependencies.py" = ["BLE001"]
+"app/main.py" = ["BLE001"]
+"app/query.py" = ["BLE001"]
+"release/preflight.py" = ["BLE001"]
+"mineru/inference_supervisor.py" = ["BLE001"]

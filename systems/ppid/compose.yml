@@ -1,0 +1,126 @@
+name: ppid
+
+services:
+  ppid-db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PPID_POSTGRES_USER:-ppid}
+      POSTGRES_PASSWORD: ${PPID_POSTGRES_PASSWORD:?Set PPID_POSTGRES_PASSWORD for the private PPID database}
+      POSTGRES_DB: ${PPID_POSTGRES_DB:-ppid}
+    volumes:
+      - ppid_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    stop_grace_period: 30s
+
+  ppid-api:
+    build:
+      context: ../..
+      dockerfile: systems/ppid/api/Dockerfile
+      target: production
+    restart: unless-stopped
+    depends_on:
+      ppid-db:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        node systems/ppid/api/dist/database/run-migrations.js &&
+        node systems/ppid/api/dist/bootstrap/run-bootstrap.js &&
+        node systems/ppid/api/dist/main.js
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      API_PORT: 8000
+      DATABASE_URL: postgres://${PPID_POSTGRES_USER:-ppid}:${PPID_POSTGRES_PASSWORD:?Set PPID_POSTGRES_PASSWORD}@ppid-db:5432/${PPID_POSTGRES_DB:-ppid}
+      DATABASE_SSL: "false"
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-5}
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY (minimum 32 characters)}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-strict}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      FIRST_ADMIN_USERNAME: ${FIRST_ADMIN_USERNAME:-}
+      FIRST_ADMIN_PASSWORD: ${FIRST_ADMIN_PASSWORD:-}
+      UPLOAD_DIR: /app/uploads
+      PPID_INTEGRATION_TOKEN: ${PPID_INTEGRATION_TOKEN:?Set PPID_INTEGRATION_TOKEN (minimum 32 characters)}
+      PPID_INTEGRATION_RATE_PER_MINUTE: ${PPID_INTEGRATION_RATE_PER_MINUTE:-60}
+      PPID_INTEGRATION_BURST: ${PPID_INTEGRATION_BURST:-10}
+    volumes:
+      - ppid_uploads:/app/uploads
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    stop_grace_period: 30s
+
+  ppid-web:
+    build:
+      context: ../..
+      dockerfile: systems/ppid/web/Dockerfile
+      target: production
+    restart: unless-stopped
+    ports:
+      - "${PPID_WEB_PORT:-8080}:8080"
+    depends_on:
+      ppid-api:
+        condition: service_healthy
+
+  ppid-mcp-server:
+    build:
+      context: ../..
+      dockerfile: systems/ppid/mcp-server/Dockerfile
+      target: production
+    restart: unless-stopped
+    depends_on:
+      ppid-api:
+        condition: service_healthy
+    environment:
+      PPID_MCP_PORT: 8001
+      PPID_MCP_ACCESS_TOKEN: ${PPID_MCP_ACCESS_TOKEN:?Set PPID_MCP_ACCESS_TOKEN (minimum 32 characters)}
+      PPID_MCP_ACCESS_TOKEN_NEXT: ${PPID_MCP_ACCESS_TOKEN_NEXT:-}
+      PPID_MCP_REQUEST_TIMEOUT_MS: ${PPID_MCP_REQUEST_TIMEOUT_MS:-30000}
+      PPID_MCP_SHUTDOWN_GRACE_MS: ${PPID_MCP_SHUTDOWN_GRACE_MS:-10000}
+      PPID_MCP_RATE_LIMIT_PER_MINUTE: ${PPID_MCP_RATE_LIMIT_PER_MINUTE:-60}
+      PPID_MCP_ALLOWED_ORIGINS: ${PPID_MCP_ALLOWED_ORIGINS:-}
+      PPID_API_INTERNAL_URL: http://ppid-api:8000
+      PPID_INTEGRATION_TOKEN: ${PPID_INTEGRATION_TOKEN:?Set PPID_INTEGRATION_TOKEN (minimum 32 characters)}
+      PPID_INTEGRATION_CONTRACT_PATH: /usr/src/app/systems/ppid/contracts/ppid-integration-v1.json
+    expose:
+      - "8001"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8001/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  ppid_postgres_data:
+  ppid_uploads:

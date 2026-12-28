@@ -1,0 +1,39 @@
+services:
+  dukcapil-api:
+    build: { target: development }
+    environment:
+      API_PORT: 8000
+      DUKCAPIL_DATABASE_URL: sqlite:////usr/src/app/dukcapil.db
+      DUKCAPIL_INTEGRATION_TOKEN: ${DUKCAPIL_INTEGRATION_TOKEN:-local-dukcapil-integration-token-32-chars}
+      DUKCAPIL_ADMIN_USERNAME: ${DUKCAPIL_ADMIN_USERNAME:-admin}
+      DUKCAPIL_ADMIN_PASSWORD: ${DUKCAPIL_ADMIN_PASSWORD:-local-dukcapil-admin-password}
+      DUKCAPIL_SESSION_SECRET: ${DUKCAPIL_SESSION_SECRET:-local-dukcapil-session-secret-32-chars}
+      DUKCAPIL_SESSION_EXPIRE_MINUTES: ${DUKCAPIL_SESSION_EXPIRE_MINUTES:-480}
+      DUKCAPIL_COOKIE_SECURE: ${DUKCAPIL_COOKIE_SECURE:-false}
+      DUKCAPIL_COOKIE_SAMESITE: ${DUKCAPIL_COOKIE_SAMESITE:-lax}
+      DUKCAPIL_COOKIE_DOMAIN: ${DUKCAPIL_COOKIE_DOMAIN:-}
+      DUKCAPIL_ADMIN_ORIGINS: ${DUKCAPIL_ADMIN_ORIGINS:-http://localhost:5175}
+      DUKCAPIL_DOCUMENT_STORAGE_DIR: /usr/src/app/documents
+      DUKCAPIL_LOGIN_RATE_LIMIT_PER_MINUTE: ${DUKCAPIL_LOGIN_RATE_LIMIT_PER_MINUTE:-10}
+    ports: ["8100:8000"]
+    volumes:
+      - ./api/src:/usr/src/app/systems/dukcapil/api/src
+      - ./api/test:/usr/src/app/systems/dukcapil/api/test
+
+  dukcapil-mcp-server:
+    build: { target: development }
+    read_only: false
+    ports: ["${DUKCAPIL_MCP_PORT:-8101}:8101"]
+    environment:
+      DUKCAPIL_MCP_PORT: 8101
+      DUKCAPIL_MCP_ACCESS_TOKEN: ${DUKCAPIL_MCP_ACCESS_TOKEN:-local-dukcapil-mcp-token-32-characters}
+      DUKCAPIL_MCP_ACCESS_TOKEN_NEXT: ${DUKCAPIL_MCP_ACCESS_TOKEN_NEXT:-}
+      DUKCAPIL_MCP_REQUEST_TIMEOUT_MS: ${DUKCAPIL_MCP_REQUEST_TIMEOUT_MS:-30000}
+      DUKCAPIL_MCP_SHUTDOWN_GRACE_MS: ${DUKCAPIL_MCP_SHUTDOWN_GRACE_MS:-10000}
+      DUKCAPIL_MCP_RATE_LIMIT_PER_MINUTE: ${DUKCAPIL_MCP_RATE_LIMIT_PER_MINUTE:-60}
+      DUKCAPIL_MCP_ALLOWED_ORIGINS: ${DUKCAPIL_MCP_ALLOWED_ORIGINS:-}
+      DUKCAPIL_API_INTERNAL_URL: http://dukcapil-api:8000
+      DUKCAPIL_INTEGRATION_TOKEN: ${DUKCAPIL_INTEGRATION_TOKEN:-local-dukcapil-integration-token-32-chars}
+    volumes:
+      - ./mcp-server/src:/usr/src/app/systems/dukcapil/mcp-server/src
+      - ./mcp-server/tests:/usr/src/app/systems/dukcapil/mcp-server/tests

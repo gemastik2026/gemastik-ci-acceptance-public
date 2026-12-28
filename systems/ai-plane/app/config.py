@@ -1,0 +1,227 @@
+import hashlib
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal, TypedDict
+
+from pydantic import AnyHttpUrl, Field, SecretStr, ValidationInfo, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LIGHTRAG_COMMIT = "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc"
+MODELS_LOCK_PATH = Path(__file__).resolve().parent.parent / "models.lock.json"
+MODELS_LOCK_SHA256 = hashlib.sha256(MODELS_LOCK_PATH.read_bytes()).hexdigest()
+
+
+class RoleProfile(TypedDict):
+    model: str
+    thinking: bool
+    num_ctx: int
+    max_output: int
+
+
+ROLE_PROFILE: dict[str, RoleProfile] = {
+    "extract": {
+        "model": "gemma4:26b",
+        "thinking": False,
+        "num_ctx": 8192,
+        "max_output": 768,
+    },
+    "query": {
+        "model": "gemma4:26b",
+        "thinking": True,
+        "num_ctx": 32768,
+        "max_output": 4096,
+    },
+    "keyword": {
+        "model": "gemma4:26b",
+        "thinking": False,
+        "num_ctx": 8192,
+        "max_output": 512,
+    },
+    "vlm": {
+        "model": "gemma4:26b",
+        "thinking": False,
+        "num_ctx": 8192,
+        "max_output": 1024,
+    },
+}
+
+
+def load_models_lock() -> dict[str, object]:
+    value: object = json.loads(MODELS_LOCK_PATH.read_text())
+    if not isinstance(value, dict):
+        raise ValueError("models lock must be a JSON object")
+    result: dict[str, object] = {}
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise ValueError("models lock keys must be strings")
+        result[key] = item
+    return result
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=None, extra="forbid")
+
+    api_version: Literal["1"] = "1"
+    schema_version: Literal[1] = 1
+    service_token: SecretStr = Field(alias="AI_PLANE_SERVICE_TOKEN", min_length=32)
+    signing_secret: SecretStr = Field(alias="AI_PLANE_SIGNING_SECRET")
+
+    ollama_url: AnyHttpUrl = Field(
+        default=AnyHttpUrl("http://host.docker.internal:11434"), alias="AI_PLANE_OLLAMA_URL"
+    )
+    mineru_url: AnyHttpUrl = Field(
+        default=AnyHttpUrl("http://mineru-api:8000"), alias="MINERU_LOCAL_ENDPOINT"
+    )
+    rerank_url: AnyHttpUrl = Field(
+        default=AnyHttpUrl("http://ai-inference:8001/v1/rerank"), alias="AI_PLANE_RERANK_URL"
+    )
+    working_dir: Path = Field(default=Path("/var/lib/lightrag"), alias="AI_PLANE_WORKING_DIR")
+
+    postgres_host: str = Field(default="lightrag-postgres", alias="POSTGRES_HOST")
+    postgres_port: int = Field(default=5432, alias="POSTGRES_PORT")
+    postgres_user: str = Field(default="lightrag", alias="POSTGRES_USER")
+    postgres_password: SecretStr = Field(alias="POSTGRES_PASSWORD")
+    postgres_database: str = Field(default="lightrag", alias="POSTGRES_DATABASE")
+    postgres_max_connections: int = Field(default=20, ge=8, le=40)
+
+    extract_model: Literal["gemma4:26b"] = "gemma4:26b"
+    query_model: Literal["gemma4:26b"] = "gemma4:26b"
+    keyword_model: Literal["gemma4:26b"] = "gemma4:26b"
+    vlm_model: Literal["gemma4:26b"] = "gemma4:26b"
+    embedding_model: Literal["bge-m3"] = "bge-m3"
+    embedding_dimensions: Literal[1024] = 1024
+    embedding_prefix_policy: Literal["none"] = "none"
+    reranker_model: Literal["BAAI/bge-reranker-v2-m3"] = "BAAI/bge-reranker-v2-m3"
+    query_mode: Literal["mix"] = "mix"
+    parser_rules: Literal[
+        "pdf:mineru-P,png:mineru-P,jpg:mineru-P,jpeg:mineru-P,"
+        "webp:mineru-P,docx:legacy-R,pptx:legacy-R,xlsx:legacy-R,*:legacy-R"
+    ] = (
+        "pdf:mineru-P,png:mineru-P,jpg:mineru-P,jpeg:mineru-P,"
+        "webp:mineru-P,docx:legacy-R,pptx:legacy-R,xlsx:legacy-R,*:legacy-R"
+    )
+    mineru_api_mode: Literal["local"] = Field(default="local", alias="MINERU_API_MODE")
+    mineru_local_backend: Literal["pipeline"] = Field(
+        default="pipeline", alias="MINERU_LOCAL_BACKEND"
+    )
+    mineru_local_image_analysis: bool = Field(default=False, alias="MINERU_LOCAL_IMAGE_ANALYSIS")
+    mineru_enable_table: Literal[True] = Field(default=True, alias="MINERU_ENABLE_TABLE")
+    mineru_enable_formula: Literal[True] = Field(default=True, alias="MINERU_ENABLE_FORMULA")
+    vlm_process_enable: Literal[False] = Field(default=False, alias="VLM_PROCESS_ENABLE")
+    workspace_cache_limit: int = Field(default=16, ge=1, le=128)
+    query_limit: Literal[5] = 5
+    ingestion_limit: Literal[1] = 1
+    query_timeout_seconds: int = Field(default=90, ge=1, le=120)
+    parse_timeout_seconds: int = Field(default=1800, ge=60, le=3600)
+    max_file_bytes: Literal[104857600] = 100 * 1024 * 1024
+    max_pdf_pages: Literal[2000] = 2000
+    max_pdf_images: Literal[3000] = 3000
+    max_image_pixels: Literal[25000000] = 25_000_000
+    parse_artifact_ttl_seconds: int = Field(
+        default=86400, alias="AI_PLANE_PARSE_ARTIFACT_TTL_SECONDS", ge=3600, le=2592000
+    )
+
+    @field_validator(
+        "mineru_local_image_analysis",
+        "mineru_enable_table",
+        "mineru_enable_formula",
+        "vlm_process_enable",
+        mode="before",
+    )
+    @classmethod
+    def validate_bool_literals(cls, value: object) -> object:
+        if isinstance(value, str):
+            if value.lower() in ("true", "1", "yes"):
+                return True
+            if value.lower() in ("false", "0", "no"):
+                return False
+        return value
+
+    @field_validator("signing_secret")
+    @classmethod
+    def validate_base64_key(cls, value: SecretStr) -> SecretStr:
+        import base64
+
+        try:
+            decoded = base64.b64decode(value.get_secret_value(), validate=True)
+        except ValueError as error:
+            raise ValueError("must be base64") from error
+        if len(decoded) != 32:
+            raise ValueError("must decode to 32 bytes")
+        return value
+
+    @field_validator(
+        "ollama_url",
+        "mineru_url",
+        "rerank_url",
+    )
+    @classmethod
+    def validate_internal_url(
+        cls,
+        value: AnyHttpUrl,
+        info: ValidationInfo,
+    ) -> AnyHttpUrl:
+        loopback = {"localhost", "127.0.0.1"}
+        allowed_by_field = {
+            "ollama_url": loopback | {"host.docker.internal"},
+            "mineru_url": loopback | {"mineru-api"},
+            "rerank_url": loopback | {"ai-inference"},
+        }
+        if info.field_name is None or value.host not in allowed_by_field[info.field_name]:
+            raise ValueError("model endpoints must be local or internal")
+        return value
+
+    @property
+    def pipeline_hash(self) -> str:
+        payload = {
+            "lightrag_commit": LIGHTRAG_COMMIT,
+            "storage": ["PGKVStorage", "PGVectorStorage", "PGGraphStorage", "PGDocStatusStorage"],
+            "models": model_profile_values(self),
+            "role_options": {
+                **ROLE_PROFILE,
+                "reranker": {
+                    "enabled": True,
+                    "chunking": True,
+                    "max_tokens_per_doc": 480,
+                },
+            },
+            "parser_rules": self.parser_rules,
+            "mineru": {
+                "api_mode": self.mineru_api_mode,
+                "local_backend": self.mineru_local_backend,
+                "image_analysis": self.mineru_local_image_analysis,
+                "table": self.mineru_enable_table,
+                "formula": self.mineru_enable_formula,
+            },
+            "vlm_process_enable": self.vlm_process_enable,
+            "models_lock_sha256": MODELS_LOCK_SHA256,
+            "query_mode": self.query_mode,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def embedding_fingerprint(self, model_digest: str) -> str:
+        value = f"{self.embedding_model}:{model_digest}:1024:{self.embedding_prefix_policy}"
+        return hashlib.sha256(value.encode()).hexdigest()
+
+
+def model_profile_values(settings: Settings) -> dict[str, object]:
+    return {
+        "extract": settings.extract_model,
+        "query": settings.query_model,
+        "keyword": settings.keyword_model,
+        "vlm": settings.vlm_model,
+        "embedding": {
+            "model": settings.embedding_model,
+            "dimensions": settings.embedding_dimensions,
+            "prefix_policy": settings.embedding_prefix_policy,
+        },
+        "reranker": settings.reranker_model,
+    }
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

@@ -1,0 +1,480 @@
+import { InjectDataSource } from "@nestjs/typeorm";
+import { DataSource } from "typeorm";
+import { Injectable } from "@nestjs/common";
+import { StorageService } from "../../storage/storage.service";
+import { recordOf } from "../../common/value";
+
+type SkillResource = {
+  path: string;
+  mimeType: string;
+  byteSize: number;
+  storageKey: string;
+  isText: boolean;
+  content?: string | undefined;
+};
+
+type SkillToolPermission = {
+  connectionId: string;
+  toolName: string;
+  shared: boolean;
+};
+
+export type SkillCatalogEntry = {
+  skillId: string;
+  revisionId: string;
+  name: string;
+  description: string;
+  instructions: string;
+  resources: SkillResource[];
+  origin: "mcp";
+  connectionId: string;
+  connectionName: string;
+  uri: string;
+  digest: string;
+  revision: number;
+  institutionName: string;
+
+  publicFacts: Record<string, unknown>;
+  tools: SkillToolPermission[];
+};
+
+export type SkillSearchResult = {
+  id: string;
+  name: string;
+  institution: string;
+  connectionName: string;
+  summary: string;
+  publicFacts: Record<string, unknown>;
+};
+
+export type SkillListPage = {
+  scope: { institutionId: string | null; allInstitutions: boolean };
+  items: SkillSearchResult[];
+  nextCursor: string | null;
+};
+
+type McpSkillRow = {
+  id: string;
+  connection_id: string;
+  connection_name: string;
+  uri: string;
+  name: string;
+  description: string;
+  instructions: string;
+  digest: string;
+  revision: number;
+  public_metadata?: Record<string, unknown> | null | undefined;
+  resources: Array<{
+    uri: string;
+    path: string;
+    mimeType: string;
+    byteSize: number;
+    content: string;
+  }>;
+  institution_name: string | null;
+};
+
+type DerivedPermissionRow = {
+  name: string;
+  is_shared: boolean;
+};
+
+type SearchRow = {
+  id: string;
+  name: string;
+  description: string;
+  institution_name: string | null;
+  connection_name: string;
+  public_metadata?: Record<string, unknown> | null | undefined;
+};
+
+function publicFactsOf(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? recordOf(value) : {};
+}
+
+function publicProjection(row: SearchRow): SkillSearchResult {
+  return {
+    id: row.id,
+    name: row.name,
+    institution: row.institution_name ?? "Platform",
+    connectionName: row.connection_name,
+    summary: row.description,
+    publicFacts: publicFactsOf(row.public_metadata),
+  };
+}
+
+const SEARCH_STOPWORDS = new Set([
+  "ada",
+  "adalah",
+  "atau",
+  "bagaimana",
+  "bisa",
+  "dan",
+  "dari",
+  "dengan",
+  "di",
+  "ini",
+  "itu",
+  "juga",
+  "ke",
+  "kita",
+  "mau",
+  "saja",
+  "saya",
+  "tidak",
+  "untuk",
+  "yang",
+]);
+
+export function searchTokens(query: string): string[] {
+  const normalized = query
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalized) return [];
+  const words = normalized.split(/\s+/).filter((word) => word.length >= 2);
+  const meaningful = words.filter((word) => word.length >= 3 && !SEARCH_STOPWORDS.has(word));
+  return [...new Set(meaningful.length > 0 ? meaningful : words)].slice(0, 12);
+}
+
+function likePattern(word: string): string {
+  return `%${word.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
+export function relevanceScore(input: {
+  query: string;
+  tokens: string[];
+  name: string;
+  description: string;
+  institution?: string | undefined;
+  connectionName?: string | undefined;
+}): number {
+  const phrase = input.query.toLowerCase().trim();
+  const name = input.name.toLowerCase();
+  const description = input.description.toLowerCase();
+  const institution = (input.institution ?? "").toLowerCase();
+  const connectionName = (input.connectionName ?? "").toLowerCase();
+  let score = 0;
+  if (phrase && name.includes(phrase)) score += 12;
+  if (phrase && description.includes(phrase)) score += 6;
+  if (phrase && connectionName.includes(phrase)) score += 6;
+  if (phrase && institution.includes(phrase)) score += 6;
+  for (const token of input.tokens) {
+    if (name.includes(token)) score += 3;
+    if (description.includes(token)) score += 1;
+    if (connectionName.includes(token)) score += 2;
+    if (institution.includes(token)) score += 2;
+  }
+  return score;
+}
+
+export function messageNamesService(message: string | undefined, serviceName: string): boolean {
+  const text = message?.trim().toLowerCase() ?? "";
+  const name = serviceName.trim().toLowerCase();
+  if (!text || !name) return false;
+  const isBoundary = (character: string | undefined) =>
+    character === undefined || !/[a-z0-9]/.test(character);
+  let index = text.indexOf(name);
+  while (index >= 0) {
+    if (isBoundary(text[index - 1]) && isBoundary(text[index + name.length])) return true;
+    index = text.indexOf(name, index + 1);
+  }
+  return false;
+}
+
+export function mergeNamedServices(
+  results: SkillSearchResult[],
+  named: SkillSearchResult[],
+  limit: number,
+): SkillSearchResult[] {
+  if (named.length === 0) return results;
+  const seen = new Set<string>();
+  return [...named, ...results]
+    .filter((result) => {
+      if (seen.has(result.id)) return false;
+      seen.add(result.id);
+      return true;
+    })
+    .slice(0, Math.max(limit, named.length));
+}
+
+@Injectable()
+export class SkillRuntimeLoader {
+  constructor(
+    @InjectDataSource() private readonly dataSource: DataSource,
+    private readonly storage: StorageService,
+  ) {}
+
+  async search(input: {
+    agentId: string;
+    institutionId: string | null;
+    query: string;
+    limit?: number | undefined;
+  }): Promise<SkillSearchResult[]> {
+    const phrase = input.query.trim().slice(0, 120);
+    const tokens = searchTokens(phrase);
+    const patterns = tokens.length > 0 ? tokens.map(likePattern) : [likePattern(phrase)];
+    const limit = Math.min(Math.max(input.limit ?? 10, 1), 25);
+    const rows = await this.dataSource.query<SearchRow[]>(
+      `select distinct on (s.id) s.id, sr.name, sr.description,
+              sr.public_metadata,
+              coalesce(i.name, c.name) as institution_name,
+              c.name as connection_name
+         from public.mcp_skill_revisions sr
+         join public.mcp_skills s on s.id = sr.skill_id
+         join public.mcp_runtime_connections c on c.id = s.connection_id
+         join public.institutions i on i.id = c.institution_id
+        where s.is_active
+          and not s.admin_disabled
+          and i.status = 'active'
+          and c.published_revision is not null
+          and sr.revision = c.published_revision
+          and ($1::uuid is null or c.institution_id = $1)
+          and (
+            $2::text = '%%'
+            or exists (
+              select 1
+                from unnest($3::text[]) as term(pattern)
+               where sr.name ilike term.pattern
+                  or sr.description ilike term.pattern
+                  or c.name ilike term.pattern
+                  or i.name ilike term.pattern
+            )
+          )
+        order by s.id, sr.name
+        limit 200`,
+      [input.institutionId, `%${phrase.replace(/[\\%_]/g, "\\$&")}%`, patterns],
+    );
+    return rows
+      .map((row) => ({
+        row,
+        score: relevanceScore({
+          query: phrase,
+          tokens,
+          name: row.name,
+          description: row.description,
+          institution: row.institution_name ?? undefined,
+          connectionName: row.connection_name,
+        }),
+      }))
+      .filter((candidate) => candidate.score > 0)
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          left.row.name.localeCompare(right.row.name, "id") ||
+          left.row.id.localeCompare(right.row.id),
+      )
+      .slice(0, limit)
+      .map(({ row }) => publicProjection(row));
+  }
+
+  async list(input: {
+    agentId: string;
+    institutionId: string | null;
+    cursor?: string | null | undefined;
+    limit?: number | undefined;
+  }): Promise<SkillListPage> {
+    const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+    const cursor = input.cursor?.trim() || null;
+    if (cursor && !/^[0-9a-f-]{36}$/i.test(cursor)) {
+      throw new Error("SERVICE_CURSOR_INVALID");
+    }
+    const rows = await this.dataSource.query<SearchRow[]>(
+      `select distinct on (s.id) s.id, sr.name, sr.description,
+              sr.public_metadata,
+              coalesce(i.name, c.name) as institution_name,
+              c.name as connection_name
+         from public.mcp_skill_revisions sr
+         join public.mcp_skills s on s.id = sr.skill_id
+         join public.mcp_runtime_connections c on c.id = s.connection_id
+         join public.institutions i on i.id = c.institution_id
+        where s.is_active
+          and not s.admin_disabled
+          and i.status = 'active'
+          and c.published_revision is not null
+          and sr.revision = c.published_revision
+          and ($1::uuid is null or c.institution_id = $1)
+          and ($2::uuid is null or s.id > $2::uuid)
+        order by s.id, sr.name
+        limit $3`,
+      [input.institutionId, cursor, limit + 1],
+    );
+    const pageRows = rows.slice(0, limit);
+    const nextCursor = rows.length > limit ? (pageRows.at(-1)?.id ?? null) : null;
+    return {
+      scope: {
+        institutionId: input.institutionId,
+        allInstitutions: input.institutionId === null,
+      },
+      items: pageRows.map((row) => publicProjection(row)),
+      nextCursor,
+    };
+  }
+
+  async loadEntry(input: {
+    agentId: string;
+    institutionId: string | null;
+    skillId: string;
+    expectedConnectionId?: string | null | undefined;
+    expectedRevisionId?: string | null | undefined;
+    expectedRevision?: number | null | undefined;
+    expectedDigest?: string | null | undefined;
+  }): Promise<SkillCatalogEntry | null> {
+    const remote = await this.dataSource.query<McpSkillRow[]>(
+      `select s.id, s.connection_id, c.name as connection_name, sr.uri, sr.name, sr.description,
+              sr.instructions, sr.digest, sr.revision, sr.public_metadata, sr.resources,
+              coalesce(i.name, c.name) as institution_name
+         from public.mcp_skills s
+         join public.mcp_skill_revisions sr on sr.skill_id = s.id
+         join public.mcp_runtime_connections c on c.id = s.connection_id
+         join public.institutions i on i.id = c.institution_id
+        where s.id = $1
+          and s.is_active
+          and not s.admin_disabled
+          and i.status = 'active'
+          and c.published_revision is not null
+          and sr.revision = c.published_revision
+          and ($2::uuid is null or c.institution_id = $2)
+          and ($5::uuid is null or c.id = $5)
+          and ($3::integer is null or sr.revision = $3)
+          and ($4::text is null or $4::text = '' or sr.digest = $4)
+        limit 1`,
+      [
+        input.skillId,
+        input.institutionId,
+        input.expectedRevision ?? null,
+        input.expectedDigest ?? null,
+        input.expectedConnectionId ?? null,
+      ],
+    );
+    if (remote[0]) return this.remoteEntry(remote[0]);
+    return null;
+  }
+
+  async loadCatalog(input: {
+    agentId: string;
+    institutionId: string | null;
+  }): Promise<SkillCatalogEntry[]> {
+    const remote = await this.dataSource.query<McpSkillRow[]>(
+      `select s.id, s.connection_id, c.name as connection_name, sr.uri, sr.name, sr.description,
+              sr.instructions, sr.digest, sr.revision, sr.public_metadata, sr.resources,
+              coalesce(i.name, c.name) as institution_name
+         from public.mcp_skills s
+         join public.mcp_skill_revisions sr on sr.skill_id = s.id
+         join public.mcp_runtime_connections c on c.id = s.connection_id
+         join public.institutions i on i.id = c.institution_id
+        where s.is_active
+          and not s.admin_disabled
+          and i.status = 'active'
+          and c.published_revision is not null
+          and sr.revision = c.published_revision
+          and ($1::uuid is null or c.institution_id = $1)
+        order by sr.name, sr.uri`,
+      [input.institutionId],
+    );
+    return Promise.all(remote.map((row) => this.remoteEntry(row)));
+  }
+
+  private async remoteEntry(row: McpSkillRow): Promise<SkillCatalogEntry> {
+    const derived = await this.dataSource
+      .query<DerivedPermissionRow[]>(
+        `select t.name,
+                (coalesce(t.capability_metadata->>'gov.gemastik/skillUri', '') = ''
+                 and jsonb_typeof(t.capability_metadata->'gov.gemastik/skillUri') is distinct from 'array') as is_shared
+           from public.mcp_tools t
+           join public.mcp_connections c on c.id = t.connection_id
+          where t.connection_id = $1
+            and t.is_active
+            and not t.admin_disabled
+            and t.discovery_revision = c.published_revision
+            and (
+              coalesce(t.capability_metadata->>'gov.gemastik/skillUri', '') = ''
+              or t.capability_metadata->>'gov.gemastik/skillUri' = $2
+              or (
+                jsonb_typeof(t.capability_metadata->'gov.gemastik/skillUri') = 'array'
+                and t.capability_metadata->'gov.gemastik/skillUri' ? $2
+              )
+            )
+          order by t.name`,
+        [row.connection_id, row.uri],
+      )
+      .catch(() => [] as DerivedPermissionRow[]);
+    const permissions: SkillToolPermission[] = derived.map((permission) => ({
+      connectionId: row.connection_id,
+      toolName: permission.name,
+      shared: permission.is_shared,
+    }));
+    return {
+      skillId: row.id,
+
+      revisionId: row.id,
+      name: row.name,
+      description: row.description,
+      instructions: row.instructions,
+      resources: Array.isArray(row.resources)
+        ? row.resources.map((resource) => ({
+            path: resource.path,
+            mimeType: resource.mimeType,
+            byteSize: resource.byteSize,
+            storageKey: "",
+            isText: resource.mimeType.startsWith("text/"),
+            content: resource.content,
+          }))
+        : [],
+      origin: "mcp" as const,
+      connectionId: row.connection_id,
+      connectionName: row.connection_name,
+      uri: row.uri,
+      digest: row.digest,
+      revision: row.revision,
+      institutionName: row.institution_name ?? "Instansi",
+      publicFacts: publicFactsOf(row.public_metadata),
+      tools: permissions,
+    };
+  }
+
+  async readResource(input: {
+    entry: SkillCatalogEntry;
+    path: string;
+    offset: number;
+    limit: number;
+  }): Promise<
+    | {
+        kind: "text";
+        path: string;
+        mimeType: string;
+        content: string;
+        nextOffset: number | null;
+      }
+    | { kind: "image"; path: string; mimeType: string; dataUrl: string }
+  > {
+    const resource = input.entry.resources.find((candidate) => candidate.path === input.path);
+    if (!resource) throw new Error("SKILL_RESOURCE_NOT_FOUND");
+    const bytes =
+      typeof resource.content === "string"
+        ? Buffer.from(resource.content, "utf8")
+        : await this.storage.getObjectBytes(this.storage.buckets.skills, resource.storageKey);
+    if (!resource.isText) {
+      if (bytes.byteLength > 5 * 1024 * 1024) throw new Error("SKILL_RESOURCE_TOO_LARGE");
+      return {
+        kind: "image",
+        path: resource.path,
+        mimeType: resource.mimeType,
+        dataUrl: `data:${resource.mimeType};base64,${bytes.toString("base64")}`,
+      };
+    }
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const offset = Math.min(input.offset, text.length);
+    const limit = Math.min(Math.max(input.limit, 1), 32_768);
+    const end = Math.min(offset + limit, text.length);
+    return {
+      kind: "text",
+      path: resource.path,
+      mimeType: resource.mimeType,
+      content: text.slice(offset, end),
+      nextOffset: end < text.length ? end : null,
+    };
+  }
+}

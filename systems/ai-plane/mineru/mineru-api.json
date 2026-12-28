@@ -1,0 +1,7 @@
+{
+  "model": {
+    "base_dir": "/models/mineru-pipeline",
+    "source": "local",
+    "small_backend": "torch"
+  }
+}

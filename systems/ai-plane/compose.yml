@@ -1,0 +1,214 @@
+name: faishal-gemastik-ai-plane
+
+include:
+  - path: compose.firecrawl.yml
+
+x-runtime: &runtime
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  init: true
+
+networks:
+  storage:
+    internal: true
+  documents:
+    internal: true
+  inference:
+    internal: true
+  ollama-egress:
+    internal: false
+
+services:
+  lightrag-postgres:
+    <<: *runtime
+    image: "gemastik/lightrag-postgres:${AI_PLANE_RELEASE_SHA:?AI_PLANE_RELEASE_SHA required}"
+    build:
+      context: postgres
+      args:
+        AI_PLANE_RELEASE_SHA: "${AI_PLANE_RELEASE_SHA}"
+    env_file: ["${AI_PLANE_ENV_FILE:-.env}"]
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=age
+      - -c
+      - max_connections=40
+    volumes:
+      - "${AI_PLANE_HOME}/data/index-slots/${AI_PLANE_INDEX_SLOT:?required}/postgres:/var/lib/postgresql/data"
+      - "./migrations:/docker-entrypoint-initdb.d:ro"
+    tmpfs: ["/tmp:size=128m", "/run/postgresql:size=16m"]
+    read_only: true
+    cap_add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+    pids_limit: 256
+    mem_limit: 6g
+    networks:
+      - storage
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DATABASE}"']
+      interval: 10s
+      timeout: 3s
+      retries: 20
+
+  ai-inference:
+    <<: *runtime
+    runtime: nvidia
+    user: "${AI_PLANE_UID:?AI_PLANE_UID required}:${AI_PLANE_GID:?AI_PLANE_GID required}"
+    image: "gemastik/mineru:${AI_PLANE_RELEASE_SHA:?AI_PLANE_RELEASE_SHA required}"
+    build:
+      context: mineru
+      args:
+        AI_PLANE_RELEASE_SHA: "${AI_PLANE_RELEASE_SHA}"
+    entrypoint: ["python3", "/opt/gemastik/inference_supervisor.py"]
+    environment:
+      HOME: /tmp
+      LOGNAME: ai-plane
+      USER: ai-plane
+      PYTHONPATH: /opt/mineru-runtime
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      CUDA_VISIBLE_DEVICES: "0"
+    volumes:
+      - "${AI_PLANE_HOME}/data/models/bge-reranker-v2-m3/snapshots/953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e:/models/bge-reranker-v2-m3:ro"
+      - "./mineru/inference_supervisor.py:/opt/gemastik/inference_supervisor.py:ro"
+      - "./mineru/inference_health.py:/opt/gemastik/inference_health.py:ro"
+    tmpfs: ["/tmp:size=2g,mode=1777,exec"]
+    read_only: true
+    pids_limit: 2048
+    mem_limit: 16g
+    depends_on:
+      lightrag-postgres: { condition: service_healthy }
+    gpus:
+      - driver: nvidia
+        device_ids: ["1"]
+        capabilities: ["gpu"]
+    networks:
+      - inference
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 30
+
+  mineru-api:
+    <<: *runtime
+    runtime: nvidia
+    user: "${AI_PLANE_UID:?AI_PLANE_UID required}:${AI_PLANE_GID:?AI_PLANE_GID required}"
+    image: "gemastik/mineru:${AI_PLANE_RELEASE_SHA:?AI_PLANE_RELEASE_SHA required}"
+    build:
+      context: mineru
+      args:
+        AI_PLANE_RELEASE_SHA: "${AI_PLANE_RELEASE_SHA}"
+    entrypoint: ["python3", "/opt/gemastik/mineru_gpu_check.py"]
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --tier
+      - basic
+      - --concurrency
+      - "1"
+      - --upload-dir
+      - /var/lib/mineru/output
+      - --retention-seconds
+      - "3600"
+      - --task-timeout
+      - "1800"
+      - --disable-image-analysis
+    environment:
+      HOME: /tmp
+      LOGNAME: ai-plane
+      USER: ai-plane
+      PYTHONPATH: /opt/mineru-packages
+      MINERU_CONFIG: /etc/mineru/mineru-api.json
+      MINERU_MODEL_SOURCE: local
+      MINERU_DEVICE_MODE: cuda
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      CUDA_VISIBLE_DEVICES: "0"
+    gpus:
+      - driver: nvidia
+        device_ids: ["1"]
+        capabilities: ["gpu"]
+    volumes:
+      - "${AI_PLANE_HOME}/data/models/mineru-pipeline/snapshots/27bffb795f8e3f15c320c6fc6e52f3f48f91a526:/models/mineru-pipeline/MinerU-4_models_torch:ro"
+      - "${AI_PLANE_HOME}/data/mineru-api:/var/lib/mineru"
+    tmpfs:
+      - "/tmp:size=2g,mode=1777,exec"
+      - "/var/lib/mineru/output:size=2g,mode=1770,uid=${AI_PLANE_UID},gid=${AI_PLANE_GID},exec"
+      - "/models/mineru-pipeline:size=256m,mode=1770,uid=${AI_PLANE_UID},gid=${AI_PLANE_GID}"
+    read_only: true
+    pids_limit: 1024
+    mem_limit: 8g
+    networks:
+      - documents
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health', timeout=2)",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 30
+
+  lightrag-adapter:
+    <<: *runtime
+    user: "${AI_PLANE_UID:?AI_PLANE_UID required}:${AI_PLANE_GID:?AI_PLANE_GID required}"
+    image: "gemastik/lightrag-adapter:${AI_PLANE_RELEASE_SHA:?AI_PLANE_RELEASE_SHA required}"
+    build:
+      context: .
+      dockerfile: adapter.Dockerfile
+      args:
+        AI_PLANE_RELEASE_SHA: "${AI_PLANE_RELEASE_SHA}"
+    env_file: ["${AI_PLANE_ENV_FILE:-.env}"]
+    environment:
+      HOME: /tmp
+      LIGHTRAG_PARSER: "pdf:mineru-P,png:mineru-P,jpg:mineru-P,jpeg:mineru-P,webp:mineru-P,docx:legacy-R,pptx:legacy-R,xlsx:legacy-R,*:legacy-R"
+      LIGHTRAG_COMMIT: "22ea2d0cbfa2b7002aa118bd0bf1780a69d489bc"
+      MINERU_API_MODE: local
+      MINERU_LOCAL_ENDPOINT: http://mineru-api:8000
+      MINERU_LOCAL_BACKEND: pipeline
+      MINERU_LOCAL_IMAGE_ANALYSIS: "false"
+      VLM_PROCESS_ENABLE: "false"
+      AI_PLANE_RERANK_URL: http://ai-inference:8001/v1/rerank
+      INPUT_DIR: /var/lib/lightrag/inputs
+      MAX_PARALLEL_INSERT: "1"
+      MAX_PARALLEL_PARSE_MINERU: "1"
+      MAX_PARALLEL_ANALYZE: "1"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      lightrag-postgres: { condition: service_healthy }
+      mineru-api: { condition: service_healthy }
+    ports: ["127.0.0.1:${AI_PLANE_ADAPTER_PORT:-9621}:9621"]
+    volumes:
+      - "${AI_PLANE_HOME}/data/index-slots/${AI_PLANE_INDEX_SLOT:?required}/lightrag:/var/lib/lightrag"
+    read_only: true
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    pids_limit: 512
+    mem_limit: 4g
+    networks:
+      - storage
+      - documents
+      - inference
+      - ollama-egress
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9621/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 12

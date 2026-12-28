@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "rootDir": "./src",
+    "module": "node16",
+    "moduleResolution": "node16"
+  },
+  "include": [
+    "src/index.ts",
+    "src/contract.ts",
+    "src/server.ts",
+    "src/ui.ts",
+    "src/ui-generated.ts"
+  ],
+  "exclude": ["node_modules", "dist", "tests", "src/browser"]
+}

@@ -1,0 +1,143 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { requirePlatformAdmin } from "@/lib/auth/access";
+import {
+  createPlatformKnowledgeContext,
+  createPlatformKnowledgeContextForTarget,
+  type KnowledgeAuthorizationContext,
+} from "@/lib/knowledge/context";
+import { uploadKnowledgeSource } from "@/lib/knowledge/upload-client";
+import {
+  approveKnowledgeDraft,
+  rejectKnowledgeDraft,
+  reparseKnowledgeSource,
+  resetKnowledgeDraft,
+  saveKnowledgeDraft,
+} from "@/lib/knowledge/review";
+import { resourceRevalidationPaths } from "@/lib/resources/cache";
+import type { ResourceScope } from "@/lib/resources/scope";
+import type { AddSourceInput } from "@/components/knowledge/add-source-form";
+import { resolvePlatformOwnerTarget } from "@/lib/resources/owner-target";
+
+async function context(owner?: AddSourceInput["owner"]) {
+  const actor = await requirePlatformAdmin();
+  if (!owner || owner.kind === "platform") {
+    return createPlatformKnowledgeContext(actor);
+  }
+  const target = await resolvePlatformOwnerTarget(actor, owner);
+  return createPlatformKnowledgeContextForTarget(actor, target);
+}
+
+function contextScope(trusted: KnowledgeAuthorizationContext): ResourceScope {
+  if (trusted.management.kind !== "platform_admin") return trusted.management.scope;
+  if (trusted.contextInstitutionId && trusted.contextInstitutionSlug) {
+    return {
+      kind: "institution",
+      institutionId: trusted.contextInstitutionId,
+      institutionSlug: trusted.contextInstitutionSlug,
+    };
+  }
+  return { kind: "platform" };
+}
+
+function refresh(trusted: KnowledgeAuthorizationContext, sourceId?: string) {
+  const scope = contextScope(trusted);
+  for (const path of resourceRevalidationPaths({
+    domain: "knowledge",
+    scope,
+    resourceId: sourceId,
+  })) {
+    revalidatePath(path);
+  }
+}
+
+export async function addSourceAction(input: AddSourceInput) {
+  const trusted = await context(input.owner);
+  const { owner: _owner, ...source } = input;
+  const result =
+    source.kind === "file"
+      ? await uploadKnowledgeSource({
+          context: trusted,
+          title: source.title,
+          files: source.files,
+        })
+      : await uploadKnowledgeSource({
+          context: trusted,
+          title: source.title,
+          text: source.text,
+        });
+  refresh(trusted);
+  return result;
+}
+
+async function saveDraftAction(input: {
+  sourceId: string;
+  draftId: string;
+  markdown: string;
+  expectedVersion: number;
+}) {
+  const trusted = await context();
+  const result = await saveKnowledgeDraft({ ...input, context: trusted });
+  refresh(trusted, input.sourceId);
+  return result;
+}
+
+async function resetDraftAction(input: { sourceId: string; draftId: string }) {
+  const trusted = await context();
+  const result = await resetKnowledgeDraft({ ...input, context: trusted });
+  refresh(trusted, input.sourceId);
+  return result;
+}
+
+async function rejectDraftAction(input: { sourceId: string; draftId: string }) {
+  const trusted = await context();
+  await rejectKnowledgeDraft({ ...input, context: trusted });
+  refresh(trusted, input.sourceId);
+}
+
+async function approveDraftAction(input: {
+  sourceId: string;
+  draftId: string;
+  expectedVersion: number;
+  markdown: string;
+}) {
+  const trusted = await context();
+  const result = await approveKnowledgeDraft({ ...input, context: trusted });
+  refresh(trusted, input.sourceId);
+  return result;
+}
+
+async function reparseSourceAction(input: { sourceId: string; contentChecksum: string }) {
+  const trusted = await context();
+  const result = await reparseKnowledgeSource({ ...input, context: trusted });
+  refresh(trusted, input.sourceId);
+  return result;
+}
+
+export async function saveReviewDraftAction(
+  sourceId: string,
+  input: { draftId: string; markdown: string; expectedVersion: number },
+) {
+  return saveDraftAction({ sourceId, ...input });
+}
+
+export async function resetReviewDraftAction(sourceId: string, input: { draftId: string }) {
+  return resetDraftAction({ sourceId, ...input });
+}
+
+export async function rejectReviewDraftAction(sourceId: string, input: { draftId: string }) {
+  return rejectDraftAction({ sourceId, ...input });
+}
+
+export async function approveReviewDraftAction(
+  sourceId: string,
+  input: { draftId: string; expectedVersion: number; markdown: string },
+) {
+  return approveDraftAction({ sourceId, ...input });
+}
+
+export async function reparseReviewSourceAction(sourceId: string, contentChecksum: string | null) {
+  if (!contentChecksum) throw new Error("Checksum konten tidak tersedia.");
+  await reparseSourceAction({ sourceId, contentChecksum });
+}

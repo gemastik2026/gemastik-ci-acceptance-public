@@ -1,0 +1,198 @@
+import { Router, json } from "express";
+import { type McpServer } from "@modelcontextprotocol/server";
+import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { Logger } from "./log.js";
+
+type Session = {
+  server: McpServer;
+  transport: NodeStreamableHTTPServerTransport;
+  abortController: AbortController;
+  inFlight: number;
+};
+
+export type McpHttpHandlerOptions = {
+  createServer(): Promise<McpServer>;
+  logger: Logger;
+};
+
+export type McpHttpHandler = {
+  router: Router;
+  drain(graceMs: number): Promise<void>;
+  sessionCount(): number;
+};
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value[0];
+  return undefined;
+}
+
+export function createMcpHttpHandler(options: McpHttpHandlerOptions): McpHttpHandler {
+  const sessions = new Map<string, Session>();
+  const router = Router();
+  let accepting = true;
+
+  router.use(json({ limit: "24mb" }));
+
+  router.post("/", async (req, res) => {
+    const sessionId = headerValue(req.headers["mcp-session-id"]);
+
+    if (sessionId) {
+      const stored = sessions.get(sessionId);
+      if (!stored) {
+        res.status(404).json({ error: "Session not found" });
+        return;
+      }
+      stored.inFlight++;
+      try {
+        await stored.transport.handleRequest(req, res, req.body);
+      } catch {
+        options.logger({
+          event: "sessionError",
+          sessionIdHash: sessionId.slice(0, 8),
+        });
+      } finally {
+        stored.inFlight--;
+      }
+      return;
+    }
+
+    const parsedBody = z.record(z.string(), z.unknown()).safeParse(req.body);
+    if (
+      !parsedBody.success ||
+      parsedBody.data["jsonrpc"] !== "2.0" ||
+      parsedBody.data["method"] !== "initialize"
+    ) {
+      res.status(400).json({ error: "First request must be initialize" });
+      return;
+    }
+    const body = parsedBody.data;
+
+    if (!accepting) {
+      res.status(503).json({ error: "Service shutting down" });
+      return;
+    }
+
+    const ac = new AbortController();
+    let server: McpServer;
+    try {
+      server = await options.createServer();
+    } catch {
+      res.status(500).json({ error: "Failed to create server" });
+      return;
+    }
+
+    const transport = new NodeStreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+    });
+
+    try {
+      await server.connect(transport);
+    } catch {
+      await server.close();
+      res.status(500).json({ error: "Failed to connect transport" });
+      return;
+    }
+
+    try {
+      await transport.handleRequest(req, res, body);
+    } catch {
+      await server.close();
+      await transport.close();
+      res.status(500).json({ error: "Failed to handle request" });
+      return;
+    }
+
+    const newSessionId = transport.sessionId;
+    if (newSessionId) {
+      const session: Session = { server, transport, abortController: ac, inFlight: 0 };
+      sessions.set(newSessionId, session);
+      transport.onclose = () => {
+        sessions.delete(newSessionId);
+        options.logger({
+          event: "sessionClosed",
+          sessionIdHash: newSessionId.slice(0, 8),
+        });
+      };
+      options.logger({
+        event: "sessionOpened",
+        sessionIdHash: newSessionId.slice(0, 8),
+      });
+    }
+  });
+
+  router.get("/", async (req, res) => {
+    const sessionId = headerValue(req.headers["mcp-session-id"]);
+    if (!sessionId) {
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+    const stored = sessions.get(sessionId);
+    if (!stored) {
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+    stored.inFlight++;
+    try {
+      await stored.transport.handleRequest(req, res, req.body);
+    } catch {
+      options.logger({
+        event: "sessionError",
+        sessionIdHash: sessionId.slice(0, 8),
+      });
+    } finally {
+      stored.inFlight--;
+    }
+  });
+
+  router.delete("/", async (req, res) => {
+    const sessionId = headerValue(req.headers["mcp-session-id"]);
+    if (!sessionId) {
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+    const stored = sessions.get(sessionId);
+    if (!stored) {
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+    stored.inFlight++;
+    try {
+      await stored.transport.handleRequest(req, res, req.body);
+    } catch {
+      options.logger({
+        event: "sessionError",
+        sessionIdHash: sessionId.slice(0, 8),
+      });
+    } finally {
+      stored.inFlight--;
+    }
+  });
+
+  async function drain(graceMs: number): Promise<void> {
+    accepting = false;
+    const deadline = Date.now() + graceMs;
+    while (
+      [...sessions.values()].some((session) => session.inFlight > 0) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    await Promise.all(
+      [...sessions.values()].map(async (session) => {
+        session.abortController.abort();
+        await session.transport.close().catch(() => undefined);
+        await session.server.close().catch(() => undefined);
+      }),
+    );
+    sessions.clear();
+  }
+
+  function sessionCount(): number {
+    return sessions.size;
+  }
+
+  return { router, drain, sessionCount };
+}
