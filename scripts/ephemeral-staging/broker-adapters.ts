@@ -186,14 +186,6 @@ export function verifyPinnedExecutable(options: { launcherPath: string; launcher
     fail("launcherSha256 wajib berupa digest SHA-256 64 karakter heksadesimal");
   }
   const resolvedPath = resolve(options.launcherPath);
-  let linkStat: ReturnType<typeof lstatSync>;
-  try {
-    linkStat = lstatSync(resolvedPath);
-  } catch {
-    fail("Launcher tepercaya tidak tersedia");
-  }
-  if (linkStat.isSymbolicLink()) fail("Launcher tepercaya tidak boleh berupa symlink");
-  if (!linkStat.isFile()) fail("Launcher tepercaya harus berupa berkas reguler");
   let fd: number | undefined;
   try {
     const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
@@ -212,8 +204,10 @@ export function verifyPinnedExecutable(options: { launcherPath: string; launcher
     }
     const stat = fstatSync(fd);
     if (!stat.isFile()) fail("Launcher tepercaya harus berupa berkas reguler");
-    if (process.platform !== "win32" && (stat.dev !== linkStat.dev || stat.ino !== linkStat.ino)) {
-      fail("Launcher tepercaya berubah saat verifikasi");
+    if (process.platform === "win32") {
+      const linkStat = lstatSync(resolvedPath);
+      if (linkStat.isSymbolicLink()) fail("Launcher tepercaya tidak boleh berupa symlink");
+      if (!linkStat.isFile()) fail("Launcher tepercaya harus berupa berkas reguler");
     }
     if (process.platform !== "win32") {
       if ((stat.mode & 0o111) === 0) fail("Launcher tepercaya tidak dapat dieksekusi");

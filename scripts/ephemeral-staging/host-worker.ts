@@ -2,7 +2,9 @@ import {
   chmodSync,
   chownSync,
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -15,8 +17,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
-import { pathToFileURL } from "node:url";
-import { mintInstallationToken } from "../../infra/ephemeral-staging/scripts/github-app-token.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   expectationFromProvisioning,
   readRunnerProvisioningRecord,
@@ -318,13 +319,13 @@ function acquireWorkerLock(
       fd = openSync(paths.workerLockFile, "wx", 0o600);
       writeFileSync(
         fd,
-        `${JSON.stringify({
+        JSON.stringify({
           schemaVersion: 1,
           pid: process.pid,
           runKey,
           stateRoot,
           startedAt,
-        })}\n`,
+        }) + "\n",
         "utf8",
       );
       return true;
@@ -366,24 +367,96 @@ function releaseWorkerFiles(paths: HostWorkerPaths): void {
 }
 
 export function readRootOnlyCredentialFile(file: string, label: string): string {
-  let stat: ReturnType<typeof lstatSync>;
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: number | undefined;
   try {
-    stat = lstatSync(file);
-  } catch {
-    throw new BrokerError(`${label} tidak ditemukan`);
+    try {
+      fd = openSync(file, constants.O_RDONLY | noFollow);
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      if (code === "ENOENT") throw new BrokerError(`${label} tidak ditemukan`);
+      if (code === "ELOOP") throw new BrokerError(`${label} tidak boleh berupa symlink`);
+      throw new BrokerError(`${label} tidak dapat dibaca`);
+    }
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new BrokerError(`${label} harus berupa berkas reguler`);
+    if (process.platform === "win32") {
+      const linkStat = lstatSync(file);
+      if (linkStat.isSymbolicLink()) {
+        throw new BrokerError(`${label} tidak boleh berupa symlink`);
+      }
+      if (!linkStat.isFile()) throw new BrokerError(`${label} harus berupa berkas reguler`);
+    }
+    if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
+      throw new BrokerError(`${label} wajib memiliki izin root-only (0600)`);
+    }
+    try {
+      return readFileSync(fd, "utf8");
+    } catch {
+      throw new BrokerError(`${label} tidak dapat dibaca`);
+    }
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
-  if (stat.isSymbolicLink()) throw new BrokerError(`${label} tidak boleh berupa symlink`);
-  if (!stat.isFile()) throw new BrokerError(`${label} harus berupa berkas reguler`);
-  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
-    throw new BrokerError(`${label} wajib memiliki izin root-only (0600)`);
+}
+
+interface VerifierTokenMintInput {
+  appId: number;
+  installationId: number;
+  privateKey: string;
+  apiUrl: string;
+  repository: string;
+  nowSeconds?: number | undefined;
+}
+
+interface VerifierTokenMintResult {
+  token: string;
+  expiresAt: string | null;
+}
+
+const APP_TOKEN_SCRIPT = fileURLToPath(
+  new URL("../../infra/ephemeral-staging/scripts/github-app-token.ts", import.meta.url),
+);
+
+function spawnGithubAppTokenMint(input: VerifierTokenMintInput): VerifierTokenMintResult {
+  const childEnv: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"] ?? "",
+    HOME: process.env["HOME"] ?? "",
+    LANG: "C.UTF-8",
+  };
+  if (typeof process.env["SystemRoot"] === "string")
+    childEnv["SystemRoot"] = process.env["SystemRoot"];
+  if (typeof process.env["SYSTEMROOT"] === "string")
+    childEnv["SYSTEMROOT"] = process.env["SYSTEMROOT"];
+  const result = spawnSync(process.execPath, [APP_TOKEN_SCRIPT, "--mint-stdin"], {
+    input: JSON.stringify({
+      ...input,
+      permissions: { actions: "read", contents: "read", metadata: "read" },
+    }),
+    encoding: "utf8",
+    timeout: 30_000,
+    maxBuffer: 256 * 1024,
+    env: childEnv,
+  });
+  if (result.error) {
+    throw new BrokerError("Proses pembuatan token verifier gagal dijalankan");
   }
-  let content: string;
+  if (result.status !== 0) {
+    throw new BrokerError("Pembuatan token verifier gagal");
+  }
+  let parsed: unknown;
   try {
-    content = readFileSync(file, "utf8");
+    parsed = JSON.parse(result.stdout.trim());
   } catch {
-    throw new BrokerError(`${label} tidak dapat dibaca`);
+    throw new BrokerError("Respons pembuatan token verifier tidak valid");
   }
-  return content;
+  if (!isRecord(parsed)) throw new BrokerError("Respons pembuatan token verifier tidak valid");
+  const { token, expiresAt } = parsed;
+  if (typeof token !== "string" || token.length === 0 || /\s/.test(token)) {
+    throw new BrokerError("Token verifier GitHub tidak valid");
+  }
+  return { token, expiresAt: typeof expiresAt === "string" ? expiresAt : null };
 }
 
 export async function resolveVerifierToken(options: {
@@ -391,6 +464,7 @@ export async function resolveVerifierToken(options: {
   env: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch | undefined;
   now?: (() => Date) | undefined;
+  mintToken?: ((input: VerifierTokenMintInput) => Promise<VerifierTokenMintResult>) | undefined;
 }): Promise<string> {
   const tokenFile = options.env["PUBLIC_VERIFIER_TOKEN_FILE"];
   if (typeof tokenFile === "string" && tokenFile.trim().length > 0) {
@@ -441,14 +515,15 @@ export async function resolveVerifierToken(options: {
     options.env["GEMASTIK_GITHUB_API_URL"].trim().length > 0
       ? options.env["GEMASTIK_GITHUB_API_URL"].trim()
       : "https://api.github.com";
-  const minted = await mintInstallationToken({
-    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  const mintToken =
+    options.mintToken ??
+    ((input: VerifierTokenMintInput) => Promise.resolve(spawnGithubAppTokenMint(input)));
+  const minted = await mintToken({
     apiUrl,
     appId,
     installationId,
     privateKey,
     repository: options.config.target.repository,
-    permissions: { actions: "read", contents: "read", metadata: "read" },
     ...(options.now ? { nowSeconds: Math.floor(options.now().getTime() / 1000) } : {}),
   });
   if (!minted.token || /\s/.test(minted.token)) {
@@ -642,11 +717,13 @@ function grantGroupReadAccess(root: string, gid: number): void {
     if (!stat.isDirectory() && !stat.isFile()) continue;
     chownSync(current, -1, gid);
     const mode = stat.mode & 0o777;
-    chmodSync(current, stat.isDirectory() ? mode | 0o050 : mode | 0o040);
     if (stat.isDirectory()) {
+      chmodSync(current, mode | 0o050);
       for (const entry of readdirSync(current)) {
         stack.push(path.join(current, entry));
       }
+    } else {
+      chmodSync(current, mode | 0o040);
     }
   }
 }
@@ -687,7 +764,11 @@ export function prepareRootlessRuntimeAccess(options: {
       const stat = lstatSync(current);
       if (stat.isDirectory()) {
         chownSync(current, -1, gid);
-        chmodSync(current, current === bindRoot ? 0o777 : 0o750);
+        if (current === bindRoot) {
+          chmodSync(current, 0o777);
+        } else {
+          chmodSync(current, 0o750);
+        }
       }
       current = path.dirname(current);
     }
@@ -898,7 +979,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
   let assignmentDigest: string | null = null;
   let checks: Array<{ name: string; result: string }> = [];
   let evidenceDigest: string | null = null;
-  let resultStatus: "success" | "failure" = "failure";
+  let resultStatus: "success" | "failure";
   let errorText: string | undefined;
   let tokenForSanitize = "";
 

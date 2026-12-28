@@ -42,7 +42,7 @@ def open_port(deadline: float) -> int:
         try:
             return os.open(JIT_PORT, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
         except OSError:
-            time.sleep(0.2)
+            select.select([], [], [], 0.2)
     return -1
 
 
@@ -94,7 +94,7 @@ def main() -> int:
         try:
             timeout = float(sys.argv[1])
         except ValueError:
-            pass
+            timeout = 300.0
     deadline = time.monotonic() + timeout
     fd = open_port(deadline)
     if fd < 0:

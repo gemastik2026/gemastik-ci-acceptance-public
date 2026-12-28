@@ -175,14 +175,19 @@ export async function generateJitRunner({
   }
   const parsed = parseJson(text, "respons runner JIT");
   if (!isRecord(parsed)) fail("Respons runner JIT tidak valid");
-  const encoded = validateJitConfig(parsed["encoded_jit_config"]);
-  const runnerRaw = parsed["runner"];
+  const { encoded_jit_config: rawEncoded, runner: runnerRaw } = parsed;
+  const encoded = validateJitConfig(rawEncoded);
   if (!isRecord(runnerRaw)) fail("Identitas runner JIT tidak tersedia");
-  const runnerId = requirePositiveInteger(runnerRaw["id"], "runner.id");
-  if (runnerRaw["name"] !== runnerName) fail("Nama runner JIT tidak cocok");
-  const returnedLabels = isUnknownArray(runnerRaw["labels"]) ? runnerRaw["labels"] : [];
+  const { id: rawRunnerId, name: returnedRunnerName, labels: rawLabels } = runnerRaw;
+  const runnerId = requirePositiveInteger(rawRunnerId, "runner.id");
+  if (returnedRunnerName !== runnerName) fail("Nama runner JIT tidak cocok");
+  const returnedLabels = isUnknownArray(rawLabels) ? rawLabels : [];
   const returnedNames = returnedLabels
-    .map((entry) => (isRecord(entry) ? entry["name"] : undefined))
+    .map((entry) => {
+      if (!isRecord(entry)) return undefined;
+      const { name } = entry;
+      return name;
+    })
     .filter((entry): entry is string => typeof entry === "string");
   for (const label of runnerLabels) {
     if (!returnedNames.includes(label)) fail(`Label runner JIT tidak terdaftar: ${label}`);

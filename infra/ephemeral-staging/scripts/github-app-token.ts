@@ -142,8 +142,9 @@ export async function mintInstallationToken({
   }
   const parsed = parseJson(text, "respons token instalasi");
   if (!isRecord(parsed)) fail("Respons token instalasi tidak valid");
-  const token = requireString(parsed["token"], "token");
-  const expiresAt = typeof parsed["expires_at"] === "string" ? parsed["expires_at"] : null;
+  const { token: rawToken, expires_at: rawExpiresAt } = parsed;
+  const token = requireString(rawToken, "token");
+  const expiresAt = typeof rawExpiresAt === "string" ? rawExpiresAt : null;
   return { token, expiresAt };
 }
 
@@ -184,8 +185,53 @@ function parsePermissions(value: unknown): Record<string, string> {
   return Object.fromEntries(entries);
 }
 
+function readStdinText(): Promise<string> {
+  return new Promise<string>((resolveText, rejectText) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    process.stdin.on("data", (chunk: Buffer | string) => {
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buffer.length;
+      if (total > 512 * 1024) {
+        rejectText(new Error("Permintaan token dari stdin terlalu besar"));
+        return;
+      }
+      chunks.push(buffer);
+    });
+    process.stdin.on("end", () => {
+      resolveText(Buffer.concat(chunks).toString("utf8"));
+    });
+    process.stdin.on("error", (error: Error) => {
+      rejectText(error);
+    });
+  });
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
+  if (args.has("--mint-stdin")) {
+    const raw = await readStdinText();
+    let parsedInput: unknown;
+    try {
+      parsedInput = JSON.parse(raw);
+    } catch {
+      fail("Permintaan token dari stdin bukan JSON valid");
+    }
+    if (!isRecord(parsedInput)) fail("Permintaan token dari stdin tidak valid");
+    const { apiUrl, appId, installationId, privateKey, repository, permissions, nowSeconds } =
+      parsedInput;
+    const result = await mintInstallationToken({
+      apiUrl: apiUrl ?? "https://api.github.com",
+      appId,
+      installationId,
+      privateKey,
+      repository,
+      permissions,
+      ...(typeof nowSeconds === "number" ? { nowSeconds } : {}),
+    });
+    jsonOutput({ token: result.token, expiresAt: result.expiresAt });
+    return;
+  }
   const apiUrl = optionalArg(args, "api-url") ?? "https://api.github.com";
   if (requireBoolean(optionalArg(args, "revoke") ?? "false", "revoke")) {
     const result = await revokeToken({

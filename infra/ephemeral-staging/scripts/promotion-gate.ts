@@ -203,8 +203,6 @@ function describeUnknown(value: unknown): string {
   if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
     return String(value);
   }
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
   return "object";
 }
 

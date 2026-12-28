@@ -517,7 +517,7 @@ export async function verifyInstallation({
   if (!isRecord(issued)) {
     fail("Respons token instalasi tidak valid");
   }
-  const issuedToken = issued["token"];
+  const { token: issuedToken } = issued;
   if (typeof issuedToken !== "string" || issuedToken.length === 0) {
     fail("Respons token instalasi tidak valid");
   }

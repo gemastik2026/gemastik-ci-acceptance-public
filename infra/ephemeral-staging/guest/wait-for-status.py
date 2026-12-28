@@ -125,7 +125,7 @@ def configure_raw(fd: int) -> None:
         try:
             tty.setraw(fd, termios.TCSANOW)
         except (termios.error, OSError):
-            pass
+            return
 
 
 def write_all(fd: int, data: bytes, timeout: float) -> bool:

@@ -51,6 +51,8 @@ def log(message: str) -> None:
 
 async def _run_process(command: Sequence[str]) -> tuple[int, str, str]:
     process = await asyncio.create_subprocess_exec(
+        "/usr/bin/env",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         *command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -346,8 +348,8 @@ def configure_tap(name: str, gateway_ip: str, prefix_len: int) -> None:
     try:
         if ipv6_disable.exists():
             ipv6_disable.write_text("1\n", encoding="ascii")
-    except OSError:
-        pass
+    except OSError as exc:
+        log(f"gagal menonaktifkan ipv6 {name}: {exc}")
     for command in (
         [ip_binary(), "link", "set", "dev", name, "up"],
         [ip_binary(), "addr", "replace", f"{gateway_ip}/{prefix_len}", "dev", name],
@@ -501,7 +503,7 @@ def main() -> int:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server.bind(args.socket_path)
-        os.chmod(args.socket_path, 0o660)
+        os.chmod(args.socket_path, 0o600)
         server.listen(1)
     except OSError as exc:
         log(f"gagal listen {args.socket_path}: {exc}")
