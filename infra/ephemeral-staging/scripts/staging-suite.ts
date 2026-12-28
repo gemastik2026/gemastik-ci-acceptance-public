@@ -1,0 +1,1333 @@
+import { spawnSync } from "node:child_process";
+import {
+  closeSync,
+  constants,
+  cpSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import process from "node:process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  fail,
+  isRecord,
+  jsonOutput,
+  parseArgs,
+  parseJson,
+  requireArg,
+  requirePositiveInteger,
+  requireSha,
+  requireString,
+} from "./lib/contracts.ts";
+
+const TRUSTED_CONTROLLER_FILES = [
+  "scripts/ci/build-plan.ts",
+  "scripts/ci/build-image.ts",
+  "scripts/ci/inspect-image.ts",
+  "scripts/ci/trivy-policy.ts",
+  "scripts/ci/strict.ts",
+  "scripts/ci/run-ai-plane.ts",
+  "e2e/synthetic/run.ts",
+  "systems/ai-plane/release/verify-runtime-models.py",
+  "config/required-staging-checks.json",
+];
+
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const DIGEST_HEX = /^[0-9a-f]{64}$/;
+
+interface ListRunOptions {
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  label?: string | undefined;
+  timeoutMs?: number | undefined;
+}
+
+interface ListRunResult {
+  stdout: string;
+  durationMs: number;
+}
+
+interface ModelDigest {
+  name: string;
+  digest: string;
+}
+
+interface E2eCheck {
+  name: string;
+  status: "success";
+  durationMs: number;
+}
+
+interface SuiteContext {
+  controllerRoot: string;
+  candidateDir: string;
+  runRoot: string;
+  assignmentDigest: string;
+  receiverVm: string;
+  gpuRuntime: string;
+  runId: string;
+  runAttempt: string;
+  runKey: string;
+}
+
+interface E2eMapping {
+  check: string;
+  pattern: RegExp;
+}
+
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
+function isErrorCode(error: unknown, code: string): boolean {
+  return isRecord(error) && error["code"] === code;
+}
+
+function isWithin(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function checkRegularFile(path: string, missingMessage: string, notRegularMessage: string): void {
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(path, constants.O_RDONLY | noFollow);
+    } catch (error) {
+      if (isErrorCode(error, "ELOOP")) fail(notRegularMessage);
+      fail(missingMessage);
+    }
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) fail(notRegularMessage);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        void 0;
+      }
+    }
+  }
+}
+
+function requireExecutionEnv(env: Record<string, unknown>, key: string): string {
+  const value = env[key];
+  if (typeof value !== "string" || value.length === 0) {
+    fail(`Lingkungan eksekusi suite wajib memuat ${key}`);
+  }
+  return value;
+}
+
+export function validateSuiteExecutionContext({
+  env,
+  controllerRoot,
+  candidateDir,
+  runRoot,
+}: {
+  env: unknown;
+  controllerRoot: unknown;
+  candidateDir: unknown;
+  runRoot: unknown;
+}): SuiteContext {
+  const controller = resolve(requireString(controllerRoot, "controller_root"));
+  const candidate = resolve(requireString(candidateDir, "candidate_dir"));
+  const run = resolve(requireString(runRoot, "run_root"));
+  if (!isRecord(env)) fail("Environment eksekusi suite tidak valid");
+  if (
+    controller === candidate ||
+    isWithin(controller, candidate) ||
+    isWithin(candidate, controller)
+  ) {
+    fail("Direktori pengendali dan kandidat harus terpisah sepenuhnya");
+  }
+  if (isWithin(controller, run) || isWithin(run, controller)) {
+    fail("Ruang run dan pengendali harus terpisah");
+  }
+  const executionRuntime = requireExecutionEnv(env, "STAGING_EXECUTION_RUNTIME");
+  if (executionRuntime !== "supervisor-gpu-runtime") {
+    fail(`Suite hanya boleh dijalankan supervisor pada runtime GPU, bukan: ${executionRuntime}`);
+  }
+  const assignmentDigest = requireExecutionEnv(env, "STAGING_ASSIGNMENT_DIGEST");
+  if (!DIGEST_HEX.test(assignmentDigest)) fail("STAGING_ASSIGNMENT_DIGEST tidak valid");
+  const receiverVm = requireExecutionEnv(env, "STAGING_RECEIVER_VM");
+  if (!SAFE_ID.test(receiverVm)) fail("STAGING_RECEIVER_VM tidak valid");
+  const gpuRuntime = requireExecutionEnv(env, "STAGING_GPU_RUNTIME");
+  if (!SAFE_ID.test(gpuRuntime)) fail("STAGING_GPU_RUNTIME tidak valid");
+  if (receiverVm === gpuRuntime) fail("VM penerima JIT dan runtime GPU tidak boleh sama");
+  if (env["GEMASTIK_JIT_RECEIVER_VM"]) {
+    fail("Suite menolak dijalankan di dalam VM penerima JIT");
+  }
+  for (const key of ["RUNNER_NAME", "RUNNER_TRACKING_ID", "RUNNER_TEMP", "GITHUB_ACTIONS"]) {
+    const value = typeof env[key] === "string" ? env[key].trim() : "";
+    if (value && value !== "false") {
+      fail(`Suite tidak boleh dijalankan langsung oleh runner JIT (${key})`);
+    }
+  }
+  const runId = requirePositiveInteger(env["GITHUB_RUN_ID"], "GITHUB_RUN_ID");
+  const runAttempt = requirePositiveInteger(env["GITHUB_RUN_ATTEMPT"], "GITHUB_RUN_ATTEMPT");
+  const runKey = `${String(runId)}-${String(runAttempt)}`;
+  const expectedRunKey = requireString(env["STAGING_RUN_KEY"] ?? runKey, "STAGING_RUN_KEY");
+  if (expectedRunKey !== runKey) fail("STAGING_RUN_KEY tidak cocok dengan identitas run");
+  return {
+    controllerRoot: controller,
+    candidateDir: candidate,
+    runRoot: run,
+    assignmentDigest,
+    receiverVm,
+    gpuRuntime,
+    runId: String(runId),
+    runAttempt: String(runAttempt),
+    runKey,
+  };
+}
+
+export function validateTrustedControllerLayout(controllerRootInput: unknown): {
+  controllerRoot: string;
+  files: Record<string, string>;
+} {
+  const controllerRoot = resolve(requireString(controllerRootInput, "controller_root"));
+  const fileEntries: Array<[string, string]> = [];
+  for (const relativePath of TRUSTED_CONTROLLER_FILES) {
+    if (relativePath.startsWith("/") || relativePath.split("/").includes("..")) {
+      fail(`Path pengendali tidak aman: ${relativePath}`);
+    }
+    const absolute = resolve(controllerRoot, relativePath);
+    if (!isWithin(controllerRoot, absolute)) {
+      fail(`Path pengendali keluar dari controller root: ${relativePath}`);
+    }
+    checkRegularFile(
+      absolute,
+      `Berkas pengendali tepercaya hilang: ${relativePath}`,
+      `Berkas pengendali tepercaya harus berkas reguler: ${relativePath}`,
+    );
+    fileEntries.push([relativePath, absolute]);
+  }
+  const files: Record<string, string> = Object.fromEntries(fileEntries);
+  return { controllerRoot, files };
+}
+
+export function assertSuiteScriptInsideController(
+  controllerRootInput: unknown,
+  scriptPathInput: unknown,
+): string {
+  if (!scriptPathInput) fail("Path skrip suite tidak tersedia");
+  const controllerRoot = resolve(requireString(controllerRootInput, "controller_root"));
+  const scriptPath = resolve(requireString(scriptPathInput, "script_path"));
+  if (!isWithin(controllerRoot, scriptPath)) {
+    fail("Skrip suite harus berada di dalam direktori pengendali tepercaya");
+  }
+  checkRegularFile(
+    scriptPath,
+    "Skrip suite pengendali harus berkas reguler",
+    "Skrip suite pengendali harus berkas reguler",
+  );
+  return scriptPath;
+}
+
+export function assertRootlessDockerInfo(output: unknown): true {
+  const securityOptions = requireString(output, "docker_security_options")
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (!securityOptions.includes("name=rootless")) {
+    fail("Runtime GPU wajib Docker rootless untuk suite staging");
+  }
+  return true;
+}
+
+function parseEnvFile(file: string): Record<string, string> {
+  let content: string;
+  try {
+    content = readFileSync(file, "utf8");
+  } catch (error) {
+    if (isErrorCode(error, "ENOENT")) return {};
+    throw error;
+  }
+  const entries: Array<[string, string]> = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const index = line.indexOf("=");
+    if (index <= 0) continue;
+    const key = line.slice(0, index);
+    const value = line.slice(index + 1);
+    let parsedValue = value;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (value.startsWith('"') && typeof parsed === "string") parsedValue = parsed;
+    } catch {
+      parsedValue = value;
+    }
+    entries.push([key, parsedValue]);
+  }
+  return Object.fromEntries(entries);
+}
+
+const SAFE_INHERITED_ENV_KEYS = [
+  "PATH",
+  "SystemRoot",
+  "ComSpec",
+  "PATHEXT",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "STAGING_EXECUTION_RUNTIME",
+  "STAGING_ASSIGNMENT_DIGEST",
+  "STAGING_RECEIVER_VM",
+  "STAGING_GPU_RUNTIME",
+  "STAGING_RUN_KEY",
+  "STAGING_OLLAMA_TAGS_URL",
+  "GITHUB_RUN_ID",
+  "GITHUB_RUN_ATTEMPT",
+  "GITHUB_REPOSITORY",
+  "GITHUB_REPOSITORY_ID",
+  "CANDIDATE_SHA",
+  "EXPECTED_MAIN_SHA",
+  "CORRELATION_ID",
+  "MODE",
+  "E2E_CONTROLLED_PAGE_URL",
+] as const;
+
+function buildBaseEnvironment(
+  processEnv: NodeJS.ProcessEnv,
+  runtimeEnv: Record<string, string>,
+  runRoot: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of SAFE_INHERITED_ENV_KEYS) {
+    const value = processEnv[key];
+    if (typeof value === "string" && value.length > 0) env[key] = value;
+  }
+  const dockerHost = processEnv["DOCKER_HOST"];
+  if (typeof dockerHost === "string" && dockerHost.startsWith("unix:///")) {
+    env["DOCKER_HOST"] = dockerHost;
+  }
+  const home = join(runRoot, "home");
+  const tmp = join(runRoot, "tmp");
+  const cache = join(runRoot, "cache");
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(tmp, { recursive: true, mode: 0o700 });
+  mkdirSync(cache, { recursive: true, mode: 0o700 });
+  const npmCache = runtimeEnv["NPM_CONFIG_CACHE"] ?? join(cache, "npm");
+  mkdirSync(npmCache, { recursive: true, mode: 0o700 });
+  return {
+    ...env,
+    ...runtimeEnv,
+    HOME: home,
+    TMPDIR: tmp,
+    TMP: tmp,
+    TEMP: tmp,
+    XDG_CACHE_HOME: cache,
+    NPM_CONFIG_CACHE: npmCache,
+    npm_config_cache: npmCache,
+    PLAYWRIGHT_BROWSERS_PATH: runtimeEnv["PLAYWRIGHT_BROWSERS_PATH"] ?? join(cache, "playwright"),
+    PIP_CACHE_DIR: runtimeEnv["PIP_CACHE_DIR"] ?? join(cache, "pip"),
+    TRIVY_CACHE_DIR: runtimeEnv["TRIVY_CACHE_DIR"] ?? join(cache, "trivy"),
+  };
+}
+
+function requireRuntimeValue(runtimeEnv: Record<string, string>, key: string): string {
+  const value = runtimeEnv[key];
+  if (typeof value !== "string" || value.length === 0) {
+    fail(`runtime.env staging tidak memuat ${key}`);
+  }
+  return value;
+}
+
+function loopbackServiceUrl(
+  runtimeEnv: Record<string, string>,
+  portKey: string,
+  pathname = "",
+): string {
+  const port = Number(requireRuntimeValue(runtimeEnv, portKey));
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    fail(`Port staging tidak valid pada ${portKey}`);
+  }
+  return `http://127.0.0.1:${String(port)}${pathname}`;
+}
+
+export interface BuildE2eEnvironmentOptions {
+  baseEnv: NodeJS.ProcessEnv;
+  runtimeEnv: Record<string, string>;
+  runRoot: string;
+  runKey: string;
+  imageTags: Record<string, string>;
+}
+
+export function buildE2eEnvironment(options: BuildE2eEnvironmentOptions): NodeJS.ProcessEnv {
+  const { baseEnv, runtimeEnv, runRoot, runKey, imageTags } = options;
+  const reportDir = join(runRoot, "evidence", "e2e");
+  const stateFile = join(reportDir, "state.json");
+  mkdirSync(reportDir, { recursive: true, mode: 0o700 });
+  const imageEnvEntries: Array<[string, string]> = [];
+  for (const [service, tag] of Object.entries(imageTags)) {
+    const key = `E2E_IMAGE_${service.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`;
+    imageEnvEntries.push([key, tag]);
+  }
+  const configuredControlledPage = baseEnv["E2E_CONTROLLED_PAGE_URL"]?.trim();
+  const controlledPageUrl =
+    configuredControlledPage && configuredControlledPage.length > 0
+      ? configuredControlledPage
+      : `http://controlled.synthetic.test/berita-${runKey}`;
+  const configuredOllamaTags = baseEnv["STAGING_OLLAMA_TAGS_URL"]?.trim();
+  const ollamaTagsUrl =
+    configuredOllamaTags && configuredOllamaTags.length > 0
+      ? configuredOllamaTags
+      : loopbackServiceUrl(runtimeEnv, "OLLAMA_HOST_PORT", "/api/tags");
+  const institutionPassword =
+    baseEnv["E2E_INSTITUTION_ADMIN_PASSWORD"]?.trim() || `Inst-${runKey}-Sintetis!1`;
+  const institutionEmail =
+    baseEnv["E2E_INSTITUTION_ADMIN_EMAIL"]?.trim() || `institusi-admin-${runKey}@staging.invalid`;
+  const institutionName =
+    baseEnv["E2E_INSTITUTION_ADMIN_NAME"]?.trim() || `Admin Instansi Sintetis ${runKey}`;
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    E2E_SYNTHETIC_RUN_ID: runKey,
+    E2E_REPORT_DIR: reportDir,
+    E2E_SYNTHETIC_BUILD: "0",
+    E2E_SYNTHETIC_EXTERNAL: "1",
+    E2E_PLATFORM_WEB_URL: loopbackServiceUrl(runtimeEnv, "PLATFORM_WEB_PORT"),
+    E2E_PLATFORM_API_URL: loopbackServiceUrl(runtimeEnv, "PLATFORM_API_PORT"),
+    E2E_PPID_WEB_URL: loopbackServiceUrl(runtimeEnv, "PPID_WEB_PORT"),
+    E2E_PPID_API_URL: loopbackServiceUrl(runtimeEnv, "PPID_API_PORT"),
+    E2E_PPID_MCP_URL: loopbackServiceUrl(runtimeEnv, "PPID_MCP_PORT"),
+    E2E_DUKCAPIL_API_URL: loopbackServiceUrl(runtimeEnv, "DUKCAPIL_API_PORT"),
+    E2E_DUKCAPIL_MCP_URL: loopbackServiceUrl(runtimeEnv, "DUKCAPIL_MCP_PORT"),
+    E2E_DPMPTSP_API_URL: loopbackServiceUrl(runtimeEnv, "DPMPTSP_API_PORT"),
+    E2E_DPMPTSP_MCP_URL: loopbackServiceUrl(runtimeEnv, "DPMPTSP_MCP_PORT"),
+    E2E_CONTROLLED_PAGE_URL: controlledPageUrl,
+    E2E_STATE_FILE: stateFile,
+    STAGING_OLLAMA_TAGS_URL: ollamaTagsUrl,
+    E2E_DB_HOST: "127.0.0.1",
+    E2E_DB_PORT: requireRuntimeValue(runtimeEnv, "PLATFORM_DB_PORT"),
+    E2E_DB_USER: requireRuntimeValue(runtimeEnv, "POSTGRES_USER"),
+    E2E_DB_PASSWORD: requireRuntimeValue(runtimeEnv, "POSTGRES_PASSWORD"),
+    E2E_DB_NAME: requireRuntimeValue(runtimeEnv, "POSTGRES_DB"),
+    E2E_PLATFORM_ADMIN_EMAIL: requireRuntimeValue(runtimeEnv, "BOOTSTRAP_ADMIN_EMAIL"),
+    E2E_PLATFORM_ADMIN_PASSWORD: requireRuntimeValue(runtimeEnv, "BOOTSTRAP_ADMIN_PASSWORD"),
+    E2E_PLATFORM_ADMIN_NAME: runtimeEnv["BOOTSTRAP_ADMIN_NAME"] ?? "Staging Admin",
+    E2E_PPID_ADMIN_USERNAME: requireRuntimeValue(runtimeEnv, "PPID_ADMIN_USERNAME"),
+    E2E_PPID_ADMIN_PASSWORD: requireRuntimeValue(runtimeEnv, "PPID_ADMIN_PASSWORD"),
+    E2E_PPID_INTEGRATION_TOKEN: requireRuntimeValue(runtimeEnv, "PPID_INTEGRATION_TOKEN"),
+    E2E_PPID_MCP_TOKEN: requireRuntimeValue(runtimeEnv, "PPID_MCP_ACCESS_TOKEN"),
+    E2E_DUKCAPIL_ADMIN_USERNAME: requireRuntimeValue(runtimeEnv, "DUKCAPIL_ADMIN_USERNAME"),
+    E2E_DUKCAPIL_ADMIN_PASSWORD: requireRuntimeValue(runtimeEnv, "DUKCAPIL_ADMIN_PASSWORD"),
+    E2E_DUKCAPIL_INTEGRATION_TOKEN: requireRuntimeValue(runtimeEnv, "DUKCAPIL_INTEGRATION_TOKEN"),
+    E2E_DUKCAPIL_MCP_TOKEN: requireRuntimeValue(runtimeEnv, "DUKCAPIL_MCP_ACCESS_TOKEN"),
+    E2E_DPMPTSP_ADMIN_USERNAME: requireRuntimeValue(runtimeEnv, "DPMPTSP_ADMIN_USERNAME"),
+    E2E_DPMPTSP_ADMIN_PASSWORD: requireRuntimeValue(runtimeEnv, "DPMPTSP_ADMIN_PASSWORD"),
+    E2E_DPMPTSP_INTEGRATION_TOKEN: requireRuntimeValue(runtimeEnv, "DPMPTSP_INTEGRATION_TOKEN"),
+    E2E_DPMPTSP_MCP_TOKEN: requireRuntimeValue(runtimeEnv, "DPMPTSP_MCP_ACCESS_TOKEN"),
+    E2E_INSTITUTION_ADMIN_EMAIL: institutionEmail,
+    E2E_INSTITUTION_ADMIN_PASSWORD: institutionPassword,
+    E2E_INSTITUTION_ADMIN_NAME: institutionName,
+    ...Object.fromEntries(imageEnvEntries),
+  };
+  delete env["E2E_MOCK_AI_URL"];
+  return env;
+}
+
+export function buildComposeImageOverrideYaml(
+  services: readonly string[],
+  serviceImages: Record<string, string>,
+): string {
+  const lines: string[] = ["services:"];
+  let count = 0;
+  for (const service of [...new Set(services)].sort()) {
+    const image = serviceImages[service];
+    if (!image) continue;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(service)) {
+      fail(`Nama layanan Compose tidak valid: ${service}`);
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image) || image.includes("..")) {
+      fail(`Referensi image tidak valid untuk ${service}: ${image}`);
+    }
+    lines.push(
+      `  ${service}:`,
+      `    image: ${JSON.stringify(image)}`,
+      "    pull_policy: never",
+      "    build: !reset null",
+    );
+    count += 1;
+  }
+  if (count === 0) return "";
+  return `${lines.join("\n")}\n`;
+}
+
+interface SuiteComposeComponentPlan {
+  component: string;
+  baseFile: string;
+  overrideFile: string;
+  projectName: string;
+  projectSuffix: string;
+  services: string[];
+}
+
+interface SuiteComposePlan {
+  schemaVersion: 1;
+  repoRoot: string;
+  envFile: string;
+  components: SuiteComposeComponentPlan[];
+}
+
+function loadSuiteComposePlan(runRoot: string): SuiteComposePlan {
+  const planFile = join(runRoot, "config", "compose-plan.json");
+  let raw: unknown;
+  try {
+    raw = parseJson(readFileSync(planFile, "utf8"), "rencana Compose staging");
+  } catch {
+    fail("Rencana Compose staging tidak ditemukan atau rusak");
+  }
+  if (
+    !isRecord(raw) ||
+    raw["schemaVersion"] !== 1 ||
+    typeof raw["repoRoot"] !== "string" ||
+    typeof raw["envFile"] !== "string" ||
+    !isUnknownArray(raw["components"]) ||
+    raw["components"].length === 0
+  ) {
+    fail("Struktur rencana Compose staging tidak valid");
+  }
+  const components: SuiteComposeComponentPlan[] = [];
+  for (const entry of raw["components"]) {
+    if (
+      !isRecord(entry) ||
+      typeof entry["component"] !== "string" ||
+      typeof entry["baseFile"] !== "string" ||
+      typeof entry["overrideFile"] !== "string" ||
+      typeof entry["projectName"] !== "string" ||
+      typeof entry["projectSuffix"] !== "string" ||
+      !isUnknownArray(entry["services"])
+    ) {
+      fail("Entri rencana Compose staging tidak valid");
+    }
+    const services = entry["services"].map((service) => requireString(service, "service"));
+    components.push({
+      component: entry["component"],
+      baseFile: entry["baseFile"],
+      overrideFile: entry["overrideFile"],
+      projectName: entry["projectName"],
+      projectSuffix: entry["projectSuffix"],
+      services,
+    });
+  }
+  return {
+    schemaVersion: 1,
+    repoRoot: resolve(raw["repoRoot"]),
+    envFile: resolve(raw["envFile"]),
+    components,
+  };
+}
+
+function isExternalComposeResource(value: unknown): boolean {
+  return isRecord(value) && value["external"] === true;
+}
+
+function parseComposeVolumeValue(
+  value: unknown,
+): { type: "bind" | "volume" | "tmpfs"; source: string; target: string; readOnly: boolean } | null {
+  if (typeof value === "string") {
+    const [source = "", target = "", mode = ""] = value.split(":");
+    if (!source || !target) return null;
+    if (source.startsWith("/") || source.startsWith(".") || source.startsWith("~")) {
+      return {
+        type: "bind",
+        source,
+        target,
+        readOnly: /(?:^|,)ro(?:,|$)/.test(mode),
+      };
+    }
+    return { type: "volume", source, target, readOnly: /(?:^|,)ro(?:,|$)/.test(mode) };
+  }
+  if (!isRecord(value)) return null;
+  const typeRaw = typeof value["type"] === "string" ? value["type"] : "volume";
+  const type = typeRaw === "bind" || typeRaw === "tmpfs" ? typeRaw : "volume";
+  const source = typeof value["source"] === "string" ? value["source"] : "";
+  const target = typeof value["target"] === "string" ? value["target"] : "";
+  const readOnly = value["read_only"] === true || value["readonly"] === true;
+  return { type, source, target, readOnly };
+}
+
+function isProductionDataMount(source: string): boolean {
+  const normalized = resolve(source);
+  const root = resolve("/mnt/model-storage");
+  if (!isWithin(root, normalized)) return false;
+  return !isWithin(join(root, "ci-cache"), normalized);
+}
+
+export function validateStagingComposeConfig(
+  input: unknown,
+  options: {
+    runRoot: string;
+    approvedReadOnlyCacheRoots: string[];
+    expectedProjectPrefix?: string | undefined;
+  },
+): void {
+  if (!isRecord(input)) fail("Hasil docker compose config tidak valid");
+  const errors: string[] = [];
+  if (
+    options.expectedProjectPrefix &&
+    typeof input["name"] === "string" &&
+    !input["name"].startsWith(options.expectedProjectPrefix)
+  ) {
+    errors.push(`Nama proyek Compose tidak cocok: ${input["name"]}`);
+  }
+  const volumesTop = isRecord(input["volumes"]) ? input["volumes"] : {};
+  for (const [name, definition] of Object.entries(volumesTop)) {
+    if (isExternalComposeResource(definition))
+      errors.push(`Volume eksternal tidak diizinkan: ${name}`);
+  }
+  const networksTop = isRecord(input["networks"]) ? input["networks"] : {};
+  for (const [name, definition] of Object.entries(networksTop)) {
+    if (isExternalComposeResource(definition))
+      errors.push(`Jaringan eksternal tidak diizinkan: ${name}`);
+  }
+  const services = isRecord(input["services"]) ? input["services"] : {};
+  for (const [serviceName, serviceRaw] of Object.entries(services)) {
+    if (!isRecord(serviceRaw)) {
+      errors.push(`Definisi layanan tidak valid: ${serviceName}`);
+      continue;
+    }
+    if (serviceRaw["privileged"] === true) {
+      errors.push(`Layanan ${serviceName} tidak boleh privileged`);
+    }
+    for (const key of ["pid", "ipc", "uts", "userns_mode", "cgroup"]) {
+      if (serviceRaw[key] === "host") {
+        errors.push(`Layanan ${serviceName} tidak boleh memakai mode host pada ${key}`);
+      }
+    }
+    const networkMode = serviceRaw["network_mode"];
+    if (networkMode === "host" || networkMode === "service:host" || networkMode === "container") {
+      errors.push(`Layanan ${serviceName} tidak boleh memakai network_mode ${networkMode}`);
+    }
+    const capAdd = isUnknownArray(serviceRaw["cap_add"]) ? serviceRaw["cap_add"] : [];
+    if (capAdd.includes("ALL") || capAdd.includes("SYS_ADMIN")) {
+      errors.push(`Layanan ${serviceName} tidak boleh menambah kapabilitas berbahaya`);
+    }
+    if (isUnknownArray(serviceRaw["devices"]) && serviceRaw["devices"].length > 0) {
+      errors.push(`Layanan ${serviceName} tidak boleh memetakan device host langsung`);
+    }
+    const volumes = isUnknownArray(serviceRaw["volumes"]) ? serviceRaw["volumes"] : [];
+    for (const volume of volumes) {
+      const parsed = parseComposeVolumeValue(volume);
+      if (!parsed) {
+        errors.push(`Volume layanan ${serviceName} tidak valid`);
+        continue;
+      }
+      if (parsed.type !== "bind") continue;
+      const source = parsed.source;
+      const normalized = resolve(source);
+      if (
+        /(?:^|[\\/])\.ssh(?:[\\/]|$)/i.test(source) ||
+        normalized.toLowerCase().includes("docker.sock") ||
+        source.startsWith("\\\\") ||
+        normalized.includes("/var/run/docker.sock")
+      ) {
+        errors.push(`Layanan ${serviceName} me-mount jalur terlarang: ${source}`);
+        continue;
+      }
+      const inRun = isWithin(options.runRoot, normalized);
+      const inApproved = options.approvedReadOnlyCacheRoots.some((root) =>
+        isWithin(root, normalized),
+      );
+      if (!inRun && !(inApproved && parsed.readOnly)) {
+        errors.push(
+          `Bind mount ${serviceName} di luar ruang run atau cache baca-saja yang disetujui: ${source}`,
+        );
+        continue;
+      }
+      if (isProductionDataMount(normalized)) {
+        errors.push(`Layanan ${serviceName} me-mount data produksi: ${source}`);
+      }
+    }
+    const envFiles = isUnknownArray(serviceRaw["env_file"]) ? serviceRaw["env_file"] : [];
+    for (const envFile of envFiles) {
+      const envPath = isRecord(envFile)
+        ? typeof envFile["path"] === "string"
+          ? envFile["path"]
+          : ""
+        : typeof envFile === "string"
+          ? envFile
+          : "";
+      if (envPath && !isWithin(options.runRoot, resolve(envPath))) {
+        errors.push(`env_file layanan ${serviceName} harus berada di ruang run: ${envPath}`);
+      }
+    }
+    const ports = isUnknownArray(serviceRaw["ports"]) ? serviceRaw["ports"] : [];
+    for (const port of ports) {
+      const hostIp = isRecord(port) && typeof port["host_ip"] === "string" ? port["host_ip"] : "";
+      if (hostIp && hostIp !== "127.0.0.1" && hostIp !== "::1") {
+        errors.push(`Port layanan ${serviceName} harus terikat loopback, ditemukan ${hostIp}`);
+      }
+    }
+  }
+  if (errors.length > 0) fail(errors.join("; "));
+}
+
+function startStagingCompose(options: {
+  runRoot: string;
+  baseEnv: NodeJS.ProcessEnv;
+  runtimeEnv: Record<string, string>;
+  serviceImages: Record<string, string>;
+}): SuiteComposePlan {
+  const plan = loadSuiteComposePlan(options.runRoot);
+  if (!existsSync(plan.repoRoot)) fail("Repo root rencana Compose staging tidak ditemukan");
+  const configDir = join(options.runRoot, "config");
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  if (!existsSync(plan.envFile)) fail("Env file Compose staging tidak ditemukan");
+  const approvedReadOnlyCacheRoots = [
+    options.runtimeEnv["MODEL_CACHE_ROOT"] ?? "",
+    plan.repoRoot,
+  ].filter(Boolean);
+  for (const component of plan.components) {
+    const imageOverride = buildComposeImageOverrideYaml(component.services, options.serviceImages);
+    const args = ["compose", "-p", component.projectName, "--env-file", plan.envFile];
+    if (component.baseFile) args.push("-f", component.baseFile);
+    args.push("-f", component.overrideFile);
+    if (imageOverride) {
+      const imageOverrideFile = join(configDir, `override-images-${component.component}.yml`);
+      writeFileSync(imageOverrideFile, imageOverride, { mode: 0o600 });
+      args.push("-f", imageOverrideFile);
+    }
+    const configResult = run("docker", [...args, "config", "--format", "json"], {
+      cwd: plan.repoRoot,
+      env: options.baseEnv,
+      label: `validasi compose ${component.component}`,
+      timeoutMs: 120_000,
+    });
+    const parsedConfig = parseJsonOutput(configResult.stdout, `compose ${component.component}`);
+    validateStagingComposeConfig(parsedConfig, {
+      runRoot: resolve(options.runRoot),
+      approvedReadOnlyCacheRoots,
+      expectedProjectPrefix: component.projectName,
+    });
+    run(
+      "docker",
+      [...args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "--remove-orphans"],
+      {
+        cwd: plan.repoRoot,
+        env: options.baseEnv,
+        label: `startup compose ${component.component}`,
+        timeoutMs: 900_000,
+      },
+    );
+  }
+  return plan;
+}
+
+function prepareCandidateMirror(options: {
+  candidateDir: string;
+  candidateSha: string;
+  controllerRoot: string;
+  runRoot: string;
+  baseEnv: NodeJS.ProcessEnv;
+}): string {
+  const mirrorRoot = join(options.runRoot, "deps", "candidate-mirror");
+  if (isWithin(options.candidateDir, mirrorRoot) || isWithin(options.controllerRoot, mirrorRoot)) {
+    fail("Mirror kandidat tidak boleh berada di dalam checkout kandidat atau pengendali");
+  }
+  mkdirSync(dirname(mirrorRoot), { recursive: true, mode: 0o700 });
+  if (existsSync(mirrorRoot)) rmSync(mirrorRoot, { recursive: true, force: true });
+  run("git", ["clone", "--quiet", "--no-checkout", "--shared", options.candidateDir, mirrorRoot], {
+    cwd: options.runRoot,
+    env: options.baseEnv,
+    label: "mirror checkout kandidat",
+  });
+  run("git", ["-C", mirrorRoot, "checkout", "--quiet", "--detach", options.candidateSha], {
+    cwd: options.runRoot,
+    env: options.baseEnv,
+    label: "checkout mirror kandidat",
+  });
+  const trustedE2eDir = join(options.controllerRoot, "e2e");
+  if (!existsSync(join(trustedE2eDir, "synthetic", "run.ts"))) {
+    fail("Harness E2E pengendali tepercaya tidak ditemukan");
+  }
+  const mirrorE2e = join(mirrorRoot, "e2e");
+  if (existsSync(mirrorE2e)) rmSync(mirrorE2e, { recursive: true, force: true });
+  cpSync(trustedE2eDir, mirrorE2e, { recursive: true, dereference: true });
+  const mirrorNodeModules = join(mirrorRoot, "node_modules");
+  const controllerModules = join(options.controllerRoot, "node_modules");
+  const candidateModules = join(options.candidateDir, "node_modules");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  if (existsSync(controllerModules)) {
+    symlinkSync(controllerModules, mirrorNodeModules, linkType);
+  } else if (existsSync(candidateModules)) {
+    symlinkSync(candidateModules, mirrorNodeModules, linkType);
+  } else {
+    run(
+      "npm",
+      [
+        "ci",
+        "--strict-peer-deps",
+        "--engine-strict",
+        "--include=optional",
+        "--prefer-offline",
+        "--no-audit",
+        "--no-fund",
+        "--ignore-scripts",
+      ],
+      {
+        cwd: mirrorRoot,
+        env: options.baseEnv,
+        label: "npm ci mirror E2E",
+        timeoutMs: 900_000,
+      },
+    );
+  }
+  return mirrorRoot;
+}
+
+function redactOutput(text: string, env: NodeJS.ProcessEnv): string {
+  let sanitized = text
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED_PRIVATE_KEY]",
+    )
+    .replace(
+      /(\b(?:authorization|proxy-authorization)\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|session[_-]?secret|authorization|credential)[A-Za-z0-9_-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1[REDACTED]",
+    );
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value !== "string" || value.length < 4) continue;
+    if (
+      !/(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|credential|private[_-]?key)/i.test(
+        key,
+      )
+    ) {
+      continue;
+    }
+    sanitized = sanitized.split(value).join("[REDACTED]");
+  }
+  return sanitized;
+}
+
+function run(command: string, args: readonly string[], options: ListRunOptions): ListRunResult {
+  const started = Date.now();
+  const result = spawnSync(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 128 * 1024 * 1024,
+    timeout: options.timeoutMs,
+  });
+  const durationMs = Date.now() - started;
+  const stdout = typeof result.stdout === "string" ? result.stdout : "";
+  const stderr = typeof result.stderr === "string" ? result.stderr : "";
+  if (stdout) process.stdout.write(redactOutput(stdout, options.env));
+  if (stderr) process.stderr.write(redactOutput(stderr, options.env));
+  if (result.error) fail(`${options.label ?? command} gagal: ${result.error.message}`);
+  if (result.status !== 0)
+    fail(`${options.label ?? command} gagal dengan kode ${String(result.status)}`);
+  return { stdout, durationMs };
+}
+
+function parseJsonOutput(text: string, label: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) fail(`${label} tidak menghasilkan JSON`);
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed;
+  } catch {
+    const lines = trimmed.split(/\r?\n/).reverse();
+    for (const line of lines) {
+      try {
+        const parsed: unknown = JSON.parse(line);
+        return parsed;
+      } catch {
+        continue;
+      }
+    }
+    fail(`${label} menghasilkan JSON tidak valid`);
+  }
+}
+
+function sanitizeSlug(value: string): string {
+  return value
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+}
+
+function modelDigests(candidateDir: string): ModelDigest[] {
+  const lockFile = join(candidateDir, "systems", "ai-plane", "models.lock.json");
+  const lock = parseJson(readFileSync(lockFile, "utf8"), "models.lock.json");
+  if (!isRecord(lock)) fail("models.lock.json tidak valid");
+  const models: ModelDigest[] = [];
+  const ollama = isRecord(lock["ollama"]) ? lock["ollama"] : {};
+  for (const [name, entry] of Object.entries(ollama)) {
+    if (!isRecord(entry) || typeof entry["digest"] !== "string") continue;
+    models.push({ name: `ollama:${name}`, digest: `sha256:${entry["digest"]}` });
+  }
+  const mineru = isRecord(lock["mineru"]) ? lock["mineru"] : {};
+  const files = isRecord(mineru["files"]) ? mineru["files"] : {};
+  for (const [file, entry] of Object.entries(files)) {
+    if (!isRecord(entry) || typeof entry["sha256"] !== "string") continue;
+    models.push({ name: `mineru:${file}`, digest: `sha256:${entry["sha256"]}` });
+  }
+  if (models.length === 0) fail("Digest model tidak ditemukan pada models.lock.json");
+  for (const model of models) {
+    if (!/^sha256:[0-9a-f]{64}$/.test(model.digest))
+      fail(`Digest model tidak valid: ${model.name}`);
+  }
+  return models;
+}
+
+function e2eCheckMapping(): E2eMapping[] {
+  return [
+    { check: "platform-admin-mcp-discovery-publish", pattern: /^platform:/i },
+    { check: "ppid-chat-request-officer-status", pattern: /^PPID:/i },
+    {
+      check: "dukcapil-form-submit-status-attachment",
+      pattern: /^Dukcapil dan DPMPTSP/i,
+    },
+    {
+      check: "dpmptsp-form-submit-status-attachment",
+      pattern: /^Dukcapil dan DPMPTSP/i,
+    },
+    { check: "knowledge-pdf-mineru-lightrag-chat-gpu", pattern: /^Knowledge dan AI:/i },
+    { check: "firecrawl-controlled-page-knowledge", pattern: /^Firecrawl:/i },
+    { check: "access-denied-cross-tenant-no-production-mutation", pattern: /^akses:/i },
+  ];
+}
+
+export function verifyE2eReport(
+  reportFile: string,
+  requiredChecks: readonly string[],
+  candidateSha: string,
+  runKeyInput: unknown,
+): E2eCheck[] {
+  let content: string;
+  try {
+    content = readFileSync(reportFile, "utf8");
+  } catch {
+    fail("Laporan Playwright E2E tidak ditemukan");
+  }
+  const report = parseJson(content, "laporan Playwright");
+  if (!isRecord(report) || report["status"] !== "passed") fail("Status E2E tidak lulus");
+  const runKey = requireString(runKeyInput, "run_key");
+  if (
+    report["mode"] !== "external" ||
+    report["commitSha"] !== candidateSha ||
+    String(report["runId"]) !== runKey ||
+    !isRecord(report["mockEvents"]) ||
+    Object.keys(report["mockEvents"]).length > 0
+  ) {
+    fail("Bukti E2E layanan nyata tidak cocok dengan kandidat dan run key");
+  }
+  if (!isUnknownArray(report["tests"])) fail("Daftar test E2E tidak tersedia");
+  const tests = report["tests"].filter(isRecord).map((entry) => ({
+    title: requireString(entry["title"], "test.title"),
+    status: requireString(entry["status"], "test.status"),
+    durationMs: typeof entry["durationMs"] === "number" ? entry["durationMs"] : 0,
+  }));
+  for (const test of tests) {
+    if (test.status !== "passed") fail(`Test E2E tidak lulus: ${test.title} (${test.status})`);
+  }
+  const checks: E2eCheck[] = [];
+  for (const mapping of e2eCheckMapping()) {
+    const matches = tests.filter((test) => mapping.pattern.test(test.title));
+    if (matches.length === 0) fail(`Test E2E wajib tidak ditemukan: ${mapping.check}`);
+    if (!requiredChecks.includes(mapping.check)) continue;
+    checks.push({
+      name: mapping.check,
+      status: "success",
+      durationMs: matches.reduce((sum, item) => sum + item.durationMs, 0),
+    });
+  }
+  const cleanup = report["cleanup"];
+  if (isRecord(cleanup) && cleanup["verified"] !== true) fail("Cleanup E2E tidak terverifikasi");
+  return checks;
+}
+
+function main(): void {
+  const args = parseArgs(process.argv.slice(2));
+  const runRoot = resolve(requireArg(args, "run-root"));
+  const candidateDir = resolve(requireArg(args, "candidate-dir"));
+  const controllerRoot = resolve(requireArg(args, "controller-root"));
+  const output = resolve(requireArg(args, "output"));
+  const candidateSha = requireSha(process.env["CANDIDATE_SHA"], "CANDIDATE_SHA");
+  const expectedMainSha = requireSha(process.env["EXPECTED_MAIN_SHA"], "EXPECTED_MAIN_SHA");
+  const correlationId = requireString(process.env["CORRELATION_ID"], "CORRELATION_ID");
+  if (process.env["PUBLIC_WORKFLOW_RUN_ID"] || process.env["PUBLIC_RUN_ATTEMPT"]) {
+    fail("Kontrak dua run tidak didukung; gunakan identitas satu run");
+  }
+  const repository = requireString(process.env["GITHUB_REPOSITORY"], "GITHUB_REPOSITORY");
+  const repositoryId = requirePositiveInteger(
+    process.env["GITHUB_REPOSITORY_ID"],
+    "GITHUB_REPOSITORY_ID",
+  );
+  const runId = String(requirePositiveInteger(process.env["GITHUB_RUN_ID"], "GITHUB_RUN_ID"));
+  const runAttempt = String(
+    requirePositiveInteger(process.env["GITHUB_RUN_ATTEMPT"], "GITHUB_RUN_ATTEMPT"),
+  );
+  const runKey = `${runId}-${runAttempt}`;
+  const mode = process.env["MODE"] === "cold" ? "cold" : "warm";
+  const runtimeEnv = parseEnvFile(join(runRoot, "config", "runtime.env"));
+  const baseEnv: NodeJS.ProcessEnv = buildBaseEnvironment(process.env, runtimeEnv, runRoot);
+  const verifyCandidateHead = (directory: string, label: string): void => {
+    const result = run("git", ["-C", directory, "rev-parse", "HEAD"], {
+      cwd: directory,
+      env: baseEnv,
+      label,
+    });
+    if (result.stdout.trim() !== candidateSha) fail(`${label} tidak cocok dengan kandidat`);
+  };
+  const verifyCandidateClean = (): void => {
+    const result = run(
+      "git",
+      ["-C", candidateDir, "status", "--porcelain", "--untracked-files=no"],
+      {
+        cwd: candidateDir,
+        env: baseEnv,
+        label: "pemeriksaan checkout bersih",
+      },
+    );
+    if (result.stdout.trim().length > 0) fail("Checkout kandidat tidak bersih");
+  };
+  const context = validateSuiteExecutionContext({
+    env: { ...process.env, ...baseEnv },
+    controllerRoot,
+    candidateDir,
+    runRoot,
+  });
+  const layout = validateTrustedControllerLayout(controllerRoot);
+  assertSuiteScriptInsideController(controllerRoot, fileURLToPath(import.meta.url));
+  const controllerFile = (relativePath: string): string => {
+    const file = layout.files[relativePath];
+    if (!file) fail(`Berkas pengendali tidak tersedia: ${relativePath}`);
+    return file;
+  };
+  const dockerInfo = run(
+    "docker",
+    ["info", "--format", "{{range .SecurityOptions}}{{println .}}{{end}}"],
+    { cwd: candidateDir, env: baseEnv, label: "verifikasi Docker rootless" },
+  );
+  assertRootlessDockerInfo(dockerInfo.stdout);
+  const evidenceDir = join(runRoot, "evidence");
+  mkdirSync(evidenceDir, { recursive: true });
+  verifyCandidateHead(candidateDir, "HEAD checkout kandidat");
+  verifyCandidateClean();
+  const ancestor = spawnSync(
+    "git",
+    ["-C", candidateDir, "merge-base", "--is-ancestor", expectedMainSha, candidateSha],
+    { encoding: "utf8", env: baseEnv },
+  );
+  if (ancestor.status !== 0) fail("expected_main_sha bukan leluhur kandidat");
+  const node = process.execPath;
+  const matrixResult = run(
+    node,
+    [controllerFile("scripts/ci/build-plan.ts"), "--matrix", "--matrix-group", "all"],
+    { cwd: candidateDir, env: baseEnv, label: "penurunan rencana build" },
+  );
+  const matrix = parseJsonOutput(matrixResult.stdout, "rencana build");
+  if (!isRecord(matrix) || !isUnknownArray(matrix["include"]) || matrix["include"].length === 0) {
+    fail("Matriks build kosong");
+  }
+  const entries = matrix["include"].filter(isRecord);
+  const expectedTargets = entries.map((entry) => requireString(entry["id"], "target.id"));
+  if (new Set(expectedTargets).size !== expectedTargets.length) fail("Target build duplikat");
+  const actual: Array<{
+    target: string;
+    digest: string;
+    imageId: string;
+    platform: string;
+    inspected: boolean;
+    trivyPassed: boolean;
+  }> = [];
+  const cacheDir = join(runRoot, "cache-overlay", "build");
+  const targetTagByService = new Map<string, string>();
+  const imageDigestByService = new Map<string, string>();
+  const targetTagById = new Map<string, string>();
+  const imageTagFor = (slug: string): string => `gemastik-ci-${slug}:${runKey}-${candidateSha}`;
+  for (const entry of entries) {
+    const targetId = requireString(entry["id"], "target.id");
+    const slug = requireString(entry["slug"], "target.slug");
+    const dockerfile = requireString(entry["dockerfile"], "target.dockerfile");
+    const targetName = requireString(entry["target"], "target.target");
+    const platform = requireString(entry["platform"], "target.platform");
+    const tag = imageTagFor(slug);
+    targetTagById.set(targetId, tag);
+    const metadata = join(evidenceDir, `build-metadata-${sanitizeSlug(slug)}.json`);
+    const buildArgs = [
+      controllerFile("scripts/ci/strict.ts"),
+      "node",
+      controllerFile("scripts/ci/build-image.ts"),
+      "--matrix-json",
+      JSON.stringify(entry),
+      "--tag",
+      tag,
+      "--sha",
+      candidateSha,
+      "--cache-backend",
+      mode === "cold" ? "none" : "server",
+      "--metadata-output",
+      metadata,
+      "--run-id",
+      runId,
+      "--run-attempt",
+      runAttempt,
+    ];
+    if (mode !== "cold") {
+      buildArgs.push("--cache-ref", `127.0.0.1:5000/gemastik-build-cache/${slug}`);
+      buildArgs.push("--cache-dir", cacheDir);
+    }
+    run(node, buildArgs, { cwd: candidateDir, env: baseEnv, label: `build ${targetId}` });
+    const imageIdResult = run("docker", ["image", "inspect", "--format", "{{.Id}}", tag], {
+      cwd: candidateDir,
+      env: baseEnv,
+      label: `image id ${targetId}`,
+    });
+    const imageId = imageIdResult.stdout.trim();
+    if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) fail(`Image ID tidak valid untuk ${targetId}`);
+    const inspectArgs = [
+      controllerFile("scripts/ci/strict.ts"),
+      "node",
+      controllerFile("scripts/ci/inspect-image.ts"),
+      tag,
+      "--sha",
+      candidateSha,
+      "--target",
+      `${dockerfile}#${targetName}`,
+      "--require-nonroot",
+    ];
+    run(node, inspectArgs, { cwd: candidateDir, env: baseEnv, label: `inspeksi ${targetId}` });
+    run(
+      node,
+      [
+        controllerFile("scripts/ci/strict.ts"),
+        "node",
+        controllerFile("scripts/ci/trivy-policy.ts"),
+        "--image",
+        tag,
+        "--image-id",
+        imageId,
+        "--target",
+        `${dockerfile}#${targetName}`,
+        "--platform",
+        platform,
+        "--summary",
+        join(evidenceDir, `trivy-${sanitizeSlug(slug)}.json`),
+      ],
+      { cwd: candidateDir, env: baseEnv, label: `trivy ${targetId}` },
+    );
+    actual.push({
+      target: targetId,
+      digest: imageId,
+      imageId,
+      platform,
+      inspected: true,
+      trivyPassed: true,
+    });
+    const services = requireString(entry["services"], "target.services").split(",").filter(Boolean);
+    for (const service of services) {
+      targetTagByService.set(service, tag);
+      imageDigestByService.set(service, imageId);
+    }
+  }
+  const mirrorRoot = prepareCandidateMirror({
+    candidateDir,
+    candidateSha,
+    controllerRoot,
+    runRoot,
+    baseEnv,
+  });
+  verifyCandidateHead(mirrorRoot, "HEAD mirror kandidat");
+  const aiDbEntry = entries.find((entry) =>
+    /systems\/ai-plane\/postgres\/Dockerfile$/.test(String(entry["dockerfile"])),
+  );
+  if (!aiDbEntry) fail("Target image database AI tidak ditemukan");
+  const aiDbId = requireString(aiDbEntry["id"], "ai-db.id");
+  const aiDbTag = targetTagById.get(aiDbId);
+  if (!aiDbTag) fail("Tag image database AI tidak ditemukan pada hasil build");
+  run(
+    node,
+    [
+      controllerFile("scripts/ci/strict.ts"),
+      "node",
+      controllerFile("scripts/ci/run-ai-plane.ts"),
+      "--integration-only",
+      "--postgres-image",
+      aiDbTag,
+    ],
+    { cwd: mirrorRoot, env: baseEnv, label: "integrasi database AI" },
+  );
+  const serviceImages = Object.fromEntries(targetTagByService);
+  const composePlan = startStagingCompose({
+    runRoot,
+    baseEnv,
+    runtimeEnv,
+    serviceImages,
+  });
+  const e2eEnv = buildE2eEnvironment({
+    baseEnv,
+    runtimeEnv,
+    runRoot,
+    runKey,
+    imageTags: serviceImages,
+  });
+  function verifyRunningImages(): void {
+    const project = `gemastik-${runKey}`;
+    const fallbackProjects = [project, `${project}-platform`, `${project}-ai`];
+    const projects = [
+      ...new Set([
+        ...composePlan.components.map((component) => component.projectName),
+        ...fallbackProjects,
+      ]),
+    ];
+    for (const [service, digest] of imageDigestByService) {
+      const containers = projects.flatMap((name) =>
+        run(
+          "docker",
+          [
+            "ps",
+            "--filter",
+            `label=com.docker.compose.project=${name}`,
+            "--filter",
+            `label=com.docker.compose.service=${service}`,
+            "--format",
+            "{{.ID}}",
+          ],
+          { cwd: mirrorRoot, env: baseEnv, label: `container ${service}` },
+        )
+          .stdout.trim()
+          .split(/\s+/)
+          .filter(Boolean),
+      );
+      if (containers.length === 0) fail(`Layanan staging belum berjalan: ${service}`);
+      const images = run(
+        "docker",
+        ["container", "inspect", "--format", "{{.Image}}", ...containers],
+        { cwd: mirrorRoot, env: baseEnv, label: `verifikasi image aktif ${service}` },
+      )
+        .stdout.trim()
+        .split(/\s+/);
+      if (images.length !== containers.length || images.some((image) => image !== digest)) {
+        fail(`Image aktif tidak cocok dengan hasil build: ${service}`);
+      }
+    }
+  }
+  verifyCandidateHead(candidateDir, "HEAD checkout kandidat sebelum verifikasi image");
+  verifyRunningImages();
+  const ollamaTags = new URL(
+    requireString(e2eEnv["STAGING_OLLAMA_TAGS_URL"], "STAGING_OLLAMA_TAGS_URL"),
+  );
+  if (
+    ollamaTags.protocol !== "http:" ||
+    !["ollama", "127.0.0.1", "localhost", "[::1]"].includes(ollamaTags.hostname) ||
+    ollamaTags.pathname !== "/api/tags" ||
+    ollamaTags.username ||
+    ollamaTags.password ||
+    ollamaTags.search ||
+    ollamaTags.hash
+  ) {
+    fail("Endpoint digest Ollama wajib berada dalam runtime staging");
+  }
+  run(
+    "python3",
+    [
+      controllerFile("systems/ai-plane/release/verify-runtime-models.py"),
+      "--root",
+      join(runRoot, "ai-plane-home"),
+      "--release-dir",
+      join(mirrorRoot, "systems", "ai-plane"),
+      "--ollama-url",
+      ollamaTags.href,
+    ],
+    { cwd: mirrorRoot, env: baseEnv, label: "verifikasi model runtime" },
+  );
+  run(node, [join(mirrorRoot, "e2e", "synthetic", "run.ts")], {
+    cwd: mirrorRoot,
+    env: e2eEnv,
+    label: "E2E sintetis",
+  });
+  verifyCandidateHead(candidateDir, "HEAD checkout kandidat setelah E2E");
+  verifyRunningImages();
+  const checkConfig = parseJson(
+    readFileSync(controllerFile("config/required-staging-checks.json"), "utf8"),
+    "konfigurasi pemeriksaan staging",
+  );
+  if (!isRecord(checkConfig) || !isUnknownArray(checkConfig["requiredChecks"])) {
+    fail("Konfigurasi requiredChecks tidak valid");
+  }
+  const requiredChecks = checkConfig["requiredChecks"].map((entry) =>
+    requireString(entry, "requiredCheck"),
+  );
+  const checks = verifyE2eReport(
+    join(evidenceDir, "e2e", "report.json"),
+    requiredChecks,
+    candidateSha,
+    runKey,
+  );
+  const crossPlaneChecks: ReadonlyArray<readonly [string, string]> = [
+    ["test:ppid-cross-plane", "test:ppid-cross-plane"],
+    ["test:instansi-cross-plane", "test:instansi-cross-plane"],
+  ];
+  for (const [name, script] of crossPlaneChecks) {
+    const result = run(node, [controllerFile("scripts/ci/strict.ts"), "npm", "run", script], {
+      cwd: mirrorRoot,
+      env: baseEnv,
+      label: name,
+    });
+    if (requiredChecks.includes(name)) {
+      checks.push({ name, status: "success", durationMs: result.durationMs });
+    }
+  }
+  for (const required of requiredChecks) {
+    if (!checks.some((entry) => entry.name === required)) {
+      fail(`Pemeriksaan wajib hilang dari bukti: ${required}`);
+    }
+  }
+  const evidence = {
+    kind: "staging-evidence",
+    version: 1,
+    candidateSha,
+    expectedMainSha,
+    correlationId,
+    repository,
+    repositoryId,
+    runId,
+    runAttempt,
+    mode,
+    build: {
+      expectedTargets,
+      actual: actual.map((entry) => ({ ...entry, runningImageDigest: entry.digest })),
+    },
+    models: modelDigests(mirrorRoot),
+    checks,
+    assignmentDigest: context.assignmentDigest,
+    execution: {
+      runtime: "supervisor-gpu-runtime",
+      receiverVm: context.receiverVm,
+      gpuRuntime: context.gpuRuntime,
+      runnerVmSeparated: true,
+    },
+    imageIdentityVerified: true,
+    sanitized: true,
+    generatedAt: new Date().toISOString(),
+  };
+  mkdirSync(dirname(output), { recursive: true });
+  writeFileSync(output, `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });
+  jsonOutput({ output, targetCount: expectedTargets.length, checkCount: checks.length });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    main();
+  } catch (error: unknown) {
+    console.error(`[staging-suite] ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+}

@@ -921,29 +921,23 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
   };
   const fullValidation = workflows[".github/workflows/full-validation.yml"];
   if (fullValidation) {
-    const workflowCall = /^on:\s*\r?\n {2}workflow_call:\s*$/m.test(fullValidation);
-    const workflowDispatch = /^on:\s*\r?\n {2}workflow_dispatch:\s*$/m.test(fullValidation);
-    if (!workflowCall && !workflowDispatch) {
-      errors.push("Full validation wajib dipicu workflow_call atau workflow_dispatch");
+    if (!/^on:\s*\r?\n {2}workflow_call:\s*$/m.test(fullValidation)) {
+      errors.push("Full validation wajib dipicu workflow_call");
     }
-    if (workflowCall) {
-      for (const trigger of [
-        "workflow_dispatch",
-        "push",
-        "schedule",
-        "pull_request",
-        "pull_request_target",
-      ]) {
-        if (hasTopLevelKey(fullValidation, trigger)) {
-          errors.push(`Full validation tidak boleh dipicu ${trigger}`);
-        }
+    for (const trigger of [
+      "workflow_dispatch",
+      "push",
+      "schedule",
+      "pull_request",
+      "pull_request_target",
+    ]) {
+      if (hasTopLevelKey(fullValidation, trigger)) {
+        errors.push(`Full validation tidak boleh dipicu ${trigger}`);
       }
-    } else if (workflowDispatch && /^ {2}(?:push|schedule):\s*$/m.test(fullValidation)) {
-      errors.push("Full validation tidak boleh dipicu push atau jadwal");
     }
     for (const input of ["candidate_sha", "expected_main_sha", "correlation_id"]) {
       if (!hasInput(fullValidation, input)) {
-        errors.push(`Input full validation wajib tersedia: ${input}`);
+        errors.push(`Input workflow_call full validation wajib tersedia: ${input}`);
       }
     }
     if (
@@ -962,54 +956,50 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
     if (!fullValidation.includes('test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"')) {
       errors.push("Full validation wajib memvalidasi HEAD kandidat setelah checkout");
     }
-    if (workflowCall) {
-      const checkouts = fullValidation.match(/uses: actions\/checkout@[0-9a-f]{40}/g) ?? [];
-      const allCheckouts = fullValidation.match(/uses: actions\/checkout@/g) ?? [];
-      if (checkouts.length !== allCheckouts.length || allCheckouts.length === 0) {
-        errors.push("Semua checkout full validation wajib dipatok ke SHA penuh");
-      }
-      const candidateCheckouts =
-        fullValidation.match(/ref:\s*\$\{\{\s*env\.CANDIDATE_REVISION\s*\}\}/g) ?? [];
-      const trustedCheckouts = fullValidation.match(/ref:\s*\$\{\{\s*github\.sha\s*\}\}/g) ?? [];
-      if (candidateCheckouts.length + trustedCheckouts.length !== allCheckouts.length) {
-        errors.push("Setiap checkout full validation wajib berupa kandidat S atau trusted M");
-      }
+    const checkouts = fullValidation.match(/uses: actions\/checkout@[0-9a-f]{40}/g) ?? [];
+    const allCheckouts = fullValidation.match(/uses: actions\/checkout@/g) ?? [];
+    if (checkouts.length !== allCheckouts.length || allCheckouts.length === 0) {
+      errors.push("Semua checkout full validation wajib dipatok ke SHA penuh");
+    }
+    const candidateCheckouts =
+      fullValidation.match(/ref:\s*\$\{\{\s*env\.CANDIDATE_REVISION\s*\}\}/g) ?? [];
+    const trustedCheckouts = fullValidation.match(/ref:\s*\$\{\{\s*github\.sha\s*\}\}/g) ?? [];
+    if (candidateCheckouts.length + trustedCheckouts.length !== allCheckouts.length) {
+      errors.push("Setiap checkout full validation wajib berupa kandidat S atau trusted M");
+    }
+    if (
+      (fullValidation.match(/Validasi checkout kandidat/g) ?? []).length !==
+      candidateCheckouts.length
+    ) {
+      errors.push("Setiap checkout kandidat wajib memvalidasi HEAD == S");
+    }
+    if (
+      (fullValidation.match(/Validasi checkout trusted M/g) ?? []).length !==
+      trustedCheckouts.length
+    ) {
+      errors.push("Setiap checkout trusted wajib memvalidasi HEAD == M");
+    }
+    for (const jobId of ["prepare", "release-validation"]) {
+      const block = jobBlock(fullValidation, jobId);
       if (
-        (fullValidation.match(/Validasi checkout kandidat/g) ?? []).length !==
-        candidateCheckouts.length
+        !block ||
+        !/ref:\s*\$\{\{\s*github\.sha\s*\}\}/.test(block) ||
+        !block.includes("Validasi checkout trusted M") ||
+        /ref:\s*\$\{\{\s*(?:env\.CANDIDATE_REVISION|inputs\.candidate_sha)/.test(block) ||
+        block.includes('test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"')
       ) {
-        errors.push("Setiap checkout kandidat wajib memvalidasi HEAD == S");
+        errors.push(
+          `Job ${jobId} full validation wajib checkout dan memvalidasi kode tepercaya dari M`,
+        );
       }
-      if (
-        (fullValidation.match(/Validasi checkout trusted M/g) ?? []).length !==
-        trustedCheckouts.length
-      ) {
-        errors.push("Setiap checkout trusted wajib memvalidasi HEAD == M");
-      }
-      for (const jobId of ["prepare", "release-validation"]) {
-        const block = jobBlock(fullValidation, jobId);
-        if (
-          !block ||
-          !/ref:\s*\$\{\{\s*github\.sha\s*\}\}/.test(block) ||
-          !block.includes("Validasi checkout trusted M") ||
-          /ref:\s*\$\{\{\s*(?:env\.CANDIDATE_REVISION|inputs\.candidate_sha)/.test(block) ||
-          block.includes('test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"')
-        ) {
-          errors.push(
-            `Job ${jobId} full validation wajib checkout dan memvalidasi kode tepercaya dari M`,
-          );
-        }
-      }
-      const release = jobBlock(fullValidation, "release-validation");
-      if (
-        !release ||
-        !release.includes(
-          "verify-required-jobs.ts --mode main --require-security --expected-jobs",
-        ) ||
-        !release.includes("required-validation-jobs.json")
-      ) {
-        errors.push("release-validation wajib memeriksa inventaris wajib dari kode M");
-      }
+    }
+    const release = jobBlock(fullValidation, "release-validation");
+    if (
+      !release ||
+      !release.includes("verify-required-jobs.ts --mode main --require-security --expected-jobs") ||
+      !release.includes("required-validation-jobs.json")
+    ) {
+      errors.push("release-validation wajib memeriksa inventaris wajib dari kode M");
     }
     if (
       /scripts\/ci\/(?:build-image|inspect-image)\.ts|--postgres-image|trivy-policy\.ts[^\n]*--image/.test(
@@ -1063,12 +1053,6 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
     if (
       /\.github\/workflows\/(?:full-validation|nightly|ephemeral-staging|promote)\.yml$/.test(file)
     ) {
-      if (
-        file === ".github/workflows/full-validation.yml" &&
-        !/^on:\s*\r?\n {2}workflow_call:\s*$/m.test(content)
-      ) {
-        continue;
-      }
       if (
         /public_workflow_run_id|public_run_attempt|private_run_id|private_run_attempt|publicWorkflowRunId|publicRunAttempt|privateRunId/.test(
           content,

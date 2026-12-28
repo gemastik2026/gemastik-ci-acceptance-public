@@ -38,6 +38,26 @@ for (const workflow of [".github/workflows/pr.yml", ".github/workflows/full-vali
   ])
     assert.ok(verifyWorkflowSafety({ [workflow]: weakened }).length);
 }
+const rootWorkflows = [
+  ".github/workflows/full-validation.yml",
+  ".github/workflows/nightly.yml",
+  ".github/workflows/ephemeral-staging.yml",
+  ".github/workflows/promote.yml",
+];
+const repositoryWorkflows = (extra: Record<string, string> = {}): Record<string, string> => {
+  const result: Record<string, string> = {};
+  for (const file of [
+    ...rootWorkflows,
+    ".github/workflows/pr.yml",
+    ".github/workflows/fast.yml",
+    ".github/workflows/security.yml",
+    ".github/workflows/trusted-quality.yml",
+  ]) {
+    result[file] = source(file);
+  }
+  return { ...result, ...extra };
+};
+assert.deepEqual(verifyWorkflowSafety(repositoryWorkflows()), []);
 const mainWorkflow = ".github/workflows/full-validation.yml";
 assert.ok(
   verifyWorkflowSafety({
@@ -64,9 +84,14 @@ assert.ok(
 );
 assert.ok(
   verifyWorkflowSafety({
+    [mainWorkflow]: source(mainWorkflow).replace("  workflow_call:", "  workflow_dispatch:"),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
     [mainWorkflow]: source(mainWorkflow).replace(
-      "workflow_dispatch:",
-      "push:\n    branches: [main]\n  workflow_dispatch:",
+      "  workflow_call:",
+      "  push:\n    branches: [main]\n  workflow_call:",
     ),
   }).length,
 );
@@ -82,6 +107,61 @@ assert.ok(
     [mainWorkflow]: source(mainWorkflow).replace(
       "run: node scripts/ci/strict.ts node scripts/ci/run-ai-plane.ts",
       "run: node scripts/ci/build-image.ts",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    [mainWorkflow]: source(mainWorkflow).replace(
+      /ref:\s*\$\{\{\s*env\.CANDIDATE_REVISION\s*\}\}/,
+      "ref: ${{ inputs.candidate_sha }}",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    [mainWorkflow]: source(mainWorkflow).replace(
+      /name: release-validation[\s\S]*?ref:\s*\$\{\{\s*github\.sha\s*\}\}/,
+      "name: release-validation\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n        with:\n          ref: ${{ env.CANDIDATE_REVISION }}",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    [mainWorkflow]: source(mainWorkflow).replace(
+      "node scripts/ci/verify-required-jobs.ts --mode main --require-security --expected-jobs",
+      "node scripts/ci/verify-required-jobs.ts --mode main --require-security",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    ".github/workflows/nightly.yml": source(".github/workflows/nightly.yml").replace(
+      "uses: ./.github/workflows/full-validation.yml",
+      "uses: ./.github/workflows/legacy-full.yml",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    ".github/workflows/nightly.yml": source(".github/workflows/nightly.yml").replace(
+      "group: nightly-ephemeral-staging",
+      "group: legacy-${{ github.run_id }}",
+    ),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    ".github/workflows/ephemeral-staging.yml": source(
+      ".github/workflows/ephemeral-staging.yml",
+    ).replace("    secrets:", "    secrets: inherit\n    secrets_old:"),
+  }).length,
+);
+assert.ok(
+  verifyWorkflowSafety({
+    ".github/workflows/promote.yml": source(".github/workflows/promote.yml").replace(
+      /ref:\s*\$\{\{\s*github\.sha\s*\}\}/,
+      "ref: ${{ inputs.candidate_sha }}",
     ),
   }).length,
 );
