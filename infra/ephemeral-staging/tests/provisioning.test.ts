@@ -1906,3 +1906,81 @@ void test("verifier host-only tidak menulis kredensial ke GitHub Actions saat ve
     await server.close();
   }
 });
+
+void test("verifier host-only disimpan aman ke host tanpa menulis ke GitHub Actions", async () => {
+  const config = loadConfig("acceptance");
+  const app = requireApp(config, "public-verifier");
+  const pem = testPrivateKey();
+  const fake = createFakeGithub(config, pem);
+  const ghCalls: GhCallRecord[] = [];
+  const logs: string[] = [];
+  const runGh = createFakeGh(fake.events, ghCalls, fake);
+  let capturedInput:
+    | {
+        appId: number;
+        installationId: number;
+        repositoryId: number;
+        repository: string;
+        privateKey: Buffer;
+      }
+    | undefined;
+  let capturedText = "";
+  const server = await startProvisioningServer({
+    config,
+    fetchImpl: fake.fetchImpl,
+    runGh,
+    logger: (message) => logs.push(message),
+    storeHostVerifier: (input) => {
+      capturedInput = input;
+      capturedText = input.privateKey.toString("utf8");
+      return Promise.resolve({
+        keyPath: "/etc/gemastik-ephemeral/verifier-app.pem",
+        metadataPath: "/etc/gemastik-ephemeral/verifier-app.json",
+      });
+    },
+  });
+  const base = server.url;
+  try {
+    const register = await fetch(`${base}/register/${app.id}`);
+    const parsed = parseRegistrationPage(await register.text());
+    const code = "kode-host-store";
+    const appId = fake.registerAppForCode(code, app);
+    const installation = required(fake.installationByApp.get(appId), "instalasi fixture");
+    fake.installations.set(installation.id, installation);
+    await fetch(`${base}/callback?code=${code}&state=${encodeURIComponent(parsed.state)}`);
+    const verify = await fetch(`${base}/verify/${app.id}`, { method: "POST" });
+    assert.equal(verify.status, 200);
+    const body = await verify.text();
+    assert.equal(body.includes("PRIVATE KEY"), false);
+    assert.match(body, /host-only/i);
+    assert.match(body, /Kredensial disimpan aman di host supervisor/i);
+    assert.doesNotMatch(body, /pending pemasangan host/i);
+    assert.equal(ghCalls.length, 0);
+    const record = required(
+      server.records.find((entry) => entry.app.id === app.id),
+      "record fixture",
+    );
+    assert.equal(record.status, "done");
+    assert.equal(record.privateKey, null);
+    assert.deepEqual(record.hostInstall, {
+      keyPath: "/etc/gemastik-ephemeral/verifier-app.pem",
+      metadataPath: "/etc/gemastik-ephemeral/verifier-app.json",
+    });
+    assert.ok(capturedInput);
+    assert.equal(capturedInput.appId, appId);
+    assert.equal(capturedInput.installationId, installation.id);
+    assert.equal(capturedInput.repositoryId, fake.repositoryIdByApp.get(appId));
+    assert.equal(capturedInput.repository, app.repository.fullName);
+    assert.equal(capturedText.includes("BEGIN"), true);
+    assert.equal(
+      capturedInput.privateKey.every((byte) => byte === 0),
+      true,
+    );
+    assert.equal(
+      logs.some((line) => line.includes("PRIVATE KEY")),
+      false,
+    );
+  } finally {
+    await server.close();
+  }
+});

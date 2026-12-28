@@ -23,6 +23,7 @@ import {
 import type { ExchangedManifest, FetchImpl, VerifiedInstallation } from "./github.ts";
 import { runGhCommand, storeAppCredentials } from "./gh.ts";
 import type { RunGh, WrittenCredential } from "./gh.ts";
+import type { StoreHostVerifier } from "./host-store.ts";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const MAX_STATE_TTL_MS = 60 * 60 * 1000;
@@ -44,6 +45,7 @@ export interface ProvisioningRecord {
   repositoryId: number | null;
   verifiedRepository: string | null;
   written: WrittenCredential[];
+  hostInstall: { readonly keyPath: string; readonly metadataPath: string } | null;
   error: string | null;
 }
 
@@ -56,6 +58,7 @@ export interface ProvisioningServerOptions {
   readonly stateTtlMs?: unknown;
   readonly fetchImpl?: FetchImpl;
   readonly runGh?: RunGh;
+  readonly storeHostVerifier?: StoreHostVerifier;
   readonly logger?: (message: string) => void;
   readonly now?: () => number;
   readonly randomBytesImpl?: (size: number) => Buffer;
@@ -200,7 +203,9 @@ function renderHome(records: readonly ProvisioningRecord[], config: ServerConfig
         action = '<span class="err">Gagal</span>';
       }
       const storage = app.hostOnly
-        ? " Kunci privat tidak disimpan di GitHub Actions. Kanal penyimpanan kunci host yang teruji belum tersedia; status pemasangan host: pending pemasangan host."
+        ? record.status === "done"
+          ? " Kunci privat disimpan hanya di host supervisor."
+          : " Kunci privat tidak disimpan di GitHub Actions. Kanal penyimpanan kunci host yang teruji belum tersedia; status pemasangan host: pending pemasangan host."
         : "";
       return (
         "<li><strong>" +
@@ -275,14 +280,22 @@ function renderRegister(
   );
 }
 
-function renderInstall(record: ProvisioningRecord, config: ServerConfig): string {
+function renderInstall(
+  record: ProvisioningRecord,
+  config: ServerConfig,
+  hostStoreAvailable: boolean,
+): string {
   const app = record.app;
   const installUrl = `${config.githubBaseUrl.replace(/\/+$/, "")}/apps/${encodeURIComponent(record.slug ?? "")}/installations/new`;
   const verifyNote = app.hostOnly
-    ? "App verifier bersifat host-only. Kunci privat tidak akan ditampilkan, disimpan, atau ditulis ke environment GitHub Actions; kunci hanya dipakai di memori untuk verifikasi instalasi lalu dihapus. Karena belum ada kanal penyimpanan kunci host yang teruji, status pemasangan host akan tetap pending dan bukan sukses provisioning."
+    ? hostStoreAvailable
+      ? "App verifier bersifat host-only. Kunci privat tidak akan ditampilkan, disimpan, atau ditulis ke environment GitHub Actions; setelah verifikasi instalasi, kunci dikirim aman ke storage host supervisor lalu dihapus dari memori."
+      : "App verifier bersifat host-only. Kunci privat tidak akan ditampilkan, disimpan, atau ditulis ke environment GitHub Actions; kunci hanya dipakai di memori untuk verifikasi instalasi lalu dihapus. Karena belum ada kanal penyimpanan kunci host yang teruji, status pemasangan host akan tetap pending dan bukan sukses provisioning."
     : "Verifikasi instalasi dan gate API read-only kebijakan branch tiap Environment dilakukan sebelum penulisan. Variabel dan secret environment ditulis ke repo target setelah semua verifikasi gagal-lolos (fail-closed). Kunci privat tidak pernah dicetak atau ditulis ke berkas.";
   const verifyLabel = app.hostOnly
-    ? "Verifikasi instalasi lalu hapus kunci dari memori"
+    ? hostStoreAvailable
+      ? "Verifikasi instalasi lalu simpan kredensial ke host"
+      : "Verifikasi instalasi lalu hapus kunci dari memori"
     : "Verifikasi instalasi lalu simpan variabel dan secret";
   return page(
     "Instal " + app.name,
@@ -334,8 +347,11 @@ function renderDone(
         "</code></li>",
     )
     .join("\n");
+  const hostInstalled = record.app.hostOnly && record.status === "done";
   const hostOnlyNote = record.app.hostOnly
-    ? "<p>App verifier host-only: tidak ada variabel atau secret yang ditulis ke environment GitHub Actions. Kunci privat sudah dihapus dari memori proses ini dan tidak pernah ditampilkan atau disimpan plaintext. Belum ada kanal penyimpanan kunci host yang teruji, sehingga status pemasangan host tetap <strong>pending pemasangan host</strong> dan provisioning belum lengkap.</p>"
+    ? hostInstalled
+      ? "<p>App verifier host-only: tidak ada variabel atau secret yang ditulis ke environment GitHub Actions. Kredensial disimpan aman di host supervisor dan kunci privat sudah dihapus dari memori proses ini tanpa pernah ditampilkan.</p>"
+      : "<p>App verifier host-only: tidak ada variabel atau secret yang ditulis ke environment GitHub Actions. Kunci privat sudah dihapus dari memori proses ini dan tidak pernah ditampilkan atau disimpan plaintext. Belum ada kanal penyimpanan kunci host yang teruji, sehingga status pemasangan host tetap <strong>pending pemasangan host</strong> dan provisioning belum lengkap.</p>"
     : [
         "<p>Kredensial berikut telah ditulis ke repo <code>" +
           escapeHtml(config.settingsRepository) +
@@ -354,12 +370,14 @@ function renderDone(
   } else {
     finished = '<p><a href="/">Lanjutkan ke App berikutnya</a></p>';
   }
-  const heading = record.app.hostOnly
-    ? '<h1 class="warn">Pending pemasangan host: ' + escapeHtml(record.app.name) + "</h1>"
-    : '<h1 class="ok">Selesai: ' + escapeHtml(record.app.name) + "</h1>";
-  const title = record.app.hostOnly
-    ? "Pending pemasangan host: " + record.app.name
-    : "Selesai: " + record.app.name;
+  const heading =
+    record.app.hostOnly && !hostInstalled
+      ? '<h1 class="warn">Pending pemasangan host: ' + escapeHtml(record.app.name) + "</h1>"
+      : '<h1 class="ok">Selesai: ' + escapeHtml(record.app.name) + "</h1>";
+  const title =
+    record.app.hostOnly && !hostInstalled
+      ? "Pending pemasangan host: " + record.app.name
+      : "Selesai: " + record.app.name;
   return page(
     title,
     [
@@ -486,6 +504,7 @@ export async function startProvisioningServer(
     fail("fetchImpl tidak tersedia");
   }
   const runGh = options.runGh ?? runGhCommand;
+  const storeHostVerifier = options.storeHostVerifier;
   const logger =
     options.logger ??
     ((message: string): void => {
@@ -507,6 +526,7 @@ export async function startProvisioningServer(
     repositoryId: null,
     verifiedRepository: null,
     written: [],
+    hostInstall: null,
     error: null,
   }));
   const byId = new Map(records.map((record) => [record.app.id, record]));
@@ -607,7 +627,12 @@ export async function startProvisioningServer(
     record.privateKey = exchanged.privateKey;
     record.status = "registered";
     logger(`[provisioning] App ${record.app.id} dibuat dengan ID ${String(record.appId)}`);
-    sendHtml(response, 200, renderInstall(record, config), pageHeaders());
+    sendHtml(
+      response,
+      200,
+      renderInstall(record, config, storeHostVerifier !== undefined),
+      pageHeaders(),
+    );
   }
 
   async function handleVerify(
@@ -695,6 +720,39 @@ export async function startProvisioningServer(
       );
       return;
     }
+    let hostInstall: { readonly keyPath: string; readonly metadataPath: string } | null = null;
+    if (record.app.hostOnly && storeHostVerifier) {
+      try {
+        hostInstall = await storeHostVerifier({
+          appId,
+          installationId: verified.installationId,
+          repositoryId: verified.repositoryId,
+          repository: verified.repository,
+          privateKey,
+        });
+      } catch (error) {
+        const message = safeErrorText(error);
+        logger(`[provisioning] pemasangan kredensial host ${record.app.id} gagal: ${message}`);
+        sendHtml(
+          response,
+          502,
+          page(
+            "Pemasangan kredensial host gagal",
+            [
+              '<h1 class="err">Pemasangan kredensial host gagal</h1>',
+              "<p>" + escapeHtml(message) + "</p>",
+              "<p>Instalasi sudah terverifikasi tetapi kredensial verifier belum tersimpan di host. Perbaiki akses supervisor lalu coba lagi; kunci privat tetap hanya di memori proses ini.</p>",
+              '<form method="post" action="/verify/' + encodeURIComponent(record.app.id) + '">',
+              '<button type="submit">Verifikasi dan simpan ulang</button>',
+              "</form>",
+              '<p><a href="/">Kembali ke daftar</a></p>',
+            ].join("\n"),
+          ),
+          pageHeaders(),
+        );
+        return;
+      }
+    }
     let stored: { readonly written: WrittenCredential[] } = { written: [] };
     if (!record.app.hostOnly) {
       try {
@@ -757,11 +815,12 @@ export async function startProvisioningServer(
     record.repositoryId = verified.repositoryId;
     record.verifiedRepository = verified.repository;
     record.written = stored.written;
-    record.status = record.app.hostOnly ? "pending-host" : "done";
+    record.hostInstall = hostInstall;
+    record.status = record.app.hostOnly && hostInstall === null ? "pending-host" : "done";
     const allTerminal = records.every((candidate) => isTerminalStatus(candidate.status));
     const anyPendingHost = records.some((candidate) => candidate.status === "pending-host");
     logger(
-      record.app.hostOnly
+      record.status === "pending-host"
         ? `[provisioning] App ${record.app.id} pending pemasangan host: instalasi ${String(verified.installationId)}, repo ${verified.repository}, id repo ${String(verified.repositoryId)}`
         : `[provisioning] App ${record.app.id} selesai: instalasi ${String(verified.installationId)}, repo ${verified.repository}, id repo ${String(verified.repositoryId)}`,
     );
@@ -890,7 +949,12 @@ export async function startProvisioningServer(
         );
         return;
       }
-      sendHtml(response, 200, renderInstall(record, config), pageHeaders());
+      sendHtml(
+        response,
+        200,
+        renderInstall(record, config, storeHostVerifier !== undefined),
+        pageHeaders(),
+      );
       return;
     }
     const verifyMatch = /^\/verify\/([^/]+)$/.exec(path);
