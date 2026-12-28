@@ -1323,11 +1323,25 @@ function main(): void {
   jsonOutput({ output, targetCount: expectedTargets.length, checkCount: checks.length });
 }
 
+function sanitizeSuiteError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "kesalahan tidak dikenal";
+  return message
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+      "[REDACTED_PRIVATE_KEY]",
+    )
+    .replace(
+      /((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|session[_-]?secret|authorization|credential)[A-Za-z0-9_-]*\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1[REDACTED]",
+    )
+    .slice(0, 500);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     main();
   } catch (error: unknown) {
-    console.error(`[staging-suite] ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`[staging-suite] ${sanitizeSuiteError(error)}`);
     process.exitCode = 1;
   }
 }
