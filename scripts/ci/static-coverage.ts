@@ -10,7 +10,6 @@ import { MANDATORY_ESLINT_RULES } from "./policy-requirements.ts";
 const TS_PATTERN = /\.(?:ts|tsx|mts|cts)$/i;
 const LINT_PATTERN = /\.[cm]?[jt]sx?$/i;
 const HANDWRITTEN_JS_PATTERN = /\.(?:js|mjs|cjs)$/i;
-const STANDALONE_JAVASCRIPT_TEMPLATE_PREFIXES = ["infra/ephemeral-staging/"];
 const GENERATED_OR_VENDOR = [
   /(?:^|\/)ui-generated\.ts$/,
   /(?:^|\/)database\.types\.ts$/,
@@ -231,10 +230,7 @@ export async function verifyStaticCoverage(root = process.cwd()): Promise<Static
     errors.push(`File diabaikan ESLint: ${file}`);
   }
   const handwrittenJs = files.filter(
-    (file) =>
-      HANDWRITTEN_JS_PATTERN.test(file) &&
-      !file.startsWith("node_modules/") &&
-      !STANDALONE_JAVASCRIPT_TEMPLATE_PREFIXES.some((prefix) => file.startsWith(prefix)),
+    (file) => HANDWRITTEN_JS_PATTERN.test(file) && !file.startsWith("node_modules/"),
   );
   for (const file of handwrittenJs) {
     errors.push(`File JavaScript tulisan tangan tidak diizinkan: ${file}`);

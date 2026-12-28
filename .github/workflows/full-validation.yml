@@ -1,7 +1,7 @@
 name: Full validation
 run-name: Full validation (${{ inputs.correlation_id }})
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       candidate_sha:
         description: SHA kandidat staging yang akan divalidasi
@@ -15,74 +15,135 @@ on:
         description: ID korelasi pemanggil untuk mengaitkan hasil
         required: true
         type: string
-concurrency:
-  group: full-validation-${{ inputs.expected_main_sha }}-${{ inputs.candidate_sha }}-${{ inputs.correlation_id }}
-  cancel-in-progress: false
+      mode:
+        description: Mode cache yang dikunci pemanggil
+        required: false
+        type: string
+        default: warm
+      promotion_enabled:
+        description: Apakah promosi diizinkan pada percobaan ini
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
   CANDIDATE_REVISION: ${{ inputs.candidate_sha }}
+  TRUSTED_REVISION: ${{ github.sha }}
 jobs:
   prepare:
     name: prepare
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected == true &&
+      github.repository == vars.CI_REPOSITORY &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read # izin: metadata-run
+      contents: read
     outputs:
       candidate_sha: ${{ steps.validate.outputs.candidate_sha }}
       expected_main_sha: ${{ steps.validate.outputs.expected_main_sha }}
       correlation_id: ${{ steps.validate.outputs.correlation_id }}
+      mode: ${{ steps.validate.outputs.mode }}
+      promotion_enabled: ${{ steps.validate.outputs.promotion_enabled }}
     steps:
-      - name: Validasi input dispatch
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validasi checkout trusted M
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TRUSTED_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.24.0"
+      - name: Ambil identitas triggering actor dari metadata run
+        id: triggering_actor
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EXPECTED_TRIGGERING_ACTOR_LOGIN: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/resolve-triggering-actor.ts \
+            --repository "$REPOSITORY" \
+            --repository-id "$REPOSITORY_ID" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-login "$EXPECTED_TRIGGERING_ACTOR_LOGIN" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Validasi konteks dan input pemanggil
         id: validate
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
           CORRELATION_ID: ${{ inputs.correlation_id }}
+          MODE: ${{ inputs.mode }}
+          PROMOTION_ENABLED: ${{ inputs.promotion_enabled }}
+          TRUSTED_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EXPECTED_REPOSITORY: ${{ vars.CI_REPOSITORY }}
+          EXPECTED_REPOSITORY_ID: ${{ vars.CI_REPOSITORY_ID }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.repository.full_name }}
+          ACTOR_ID: ${{ github.actor_id }}
+          ACTOR_LOGIN: ${{ github.actor }}
+          TRIGGERING_ACTOR_ID: ${{ steps.triggering_actor.outputs.triggering_actor_id }}
+          TRIGGERING_ACTOR_LOGIN: ${{ steps.triggering_actor.outputs.triggering_actor_login }}
+          ALLOWED_ACTOR_IDS: ${{ vars.CI_ALLOWED_ACTOR_IDS }}
+          ALLOWED_ACTOR_LOGINS: ${{ vars.CI_ALLOWED_ACTOR_LOGINS }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
-            echo "::error::Full validation wajib dipanggil pada ref main" >&2
-            exit 1
-          fi
-          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::candidate_sha bukan SHA commit lengkap: $CANDIDATE_SHA" >&2
-            exit 1
-          fi
-          if [[ ! "$EXPECTED_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::expected_main_sha bukan SHA commit lengkap: $EXPECTED_MAIN_SHA" >&2
-            exit 1
-          fi
-          if [[ ! "$CORRELATION_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]]; then
-            echo "::error::correlation_id tidak valid" >&2
-            exit 1
-          fi
-          if [[ "$GITHUB_SHA" != "$EXPECTED_MAIN_SHA" ]]; then
-            echo "::error::SHA workflow main $GITHUB_SHA tidak sama dengan expected_main_sha $EXPECTED_MAIN_SHA" >&2
-            exit 1
-          fi
-          echo "candidate_sha=$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
-          echo "expected_main_sha=$EXPECTED_MAIN_SHA" >> "$GITHUB_OUTPUT"
-          echo "correlation_id=$CORRELATION_ID" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ env.CANDIDATE_REVISION }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Validasi checkout kandidat
-        env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-      - name: Pastikan main yang diharapkan adalah leluhur kandidat
+          node infra/ephemeral-staging/scripts/validate-inputs.ts \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --expected-main-sha "$EXPECTED_MAIN_SHA" \
+            --correlation-id "$CORRELATION_ID" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --mode "$MODE" \
+            --promotion-enabled "$PROMOTION_ENABLED" \
+            --repository "$REPOSITORY" \
+            --repository-id "$REPOSITORY_ID" \
+            --expected-repository "$EXPECTED_REPOSITORY" \
+            --expected-repository-id "$EXPECTED_REPOSITORY_ID" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --ref "$REF" \
+            --ref-protected "$REF_PROTECTED" \
+            --ref-type "$REF_TYPE" \
+            --event "$EVENT_NAME" \
+            --sha "$TRUSTED_SHA" \
+            --expected-sha "$EXPECTED_MAIN_SHA" \
+            --head-repository "$HEAD_REPOSITORY" \
+            --actor-id "$ACTOR_ID" \
+            --actor-login "$ACTOR_LOGIN" \
+            --triggering-actor-id "$TRIGGERING_ACTOR_ID" \
+            --triggering-actor-login "$TRIGGERING_ACTOR_LOGIN" \
+            --allowed-actor-ids "$ALLOWED_ACTOR_IDS" \
+            --allowed-actor-logins "$ALLOWED_ACTOR_LOGINS" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Ambil commit kandidat dan periksa riwayat
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "${EXPECTED_MAIN_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$EXPECTED_MAIN_SHA"
-          fi
           git cat-file -e "${EXPECTED_MAIN_SHA}^{commit}"
+          if ! git cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$CANDIDATE_SHA"
+          fi
+          git cat-file -e "${CANDIDATE_SHA}^{commit}"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_MAIN_SHA"
           if ! git merge-base --is-ancestor "$EXPECTED_MAIN_SHA" "$CANDIDATE_SHA"; then
             echo "::error::Riwayat menyimpang: $EXPECTED_MAIN_SHA bukan leluhur $CANDIDATE_SHA; rekonsiliasi melalui PR diperlukan" >&2
             exit 1
@@ -155,7 +216,8 @@ jobs:
       - run: node scripts/ci/strict.ts npm ci --strict-peer-deps --engine-strict --foreground-scripts --include=optional --prefer-offline --no-audit --no-fund
       - name: Siapkan Hadolint
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/hadolint" https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/hadolint" https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64
+          printf '%s  %s\n' 'a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244' "$RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Verifikasi kebijakan global
@@ -525,7 +587,8 @@ jobs:
       - run: node scripts/ci/strict.ts npm ci --strict-peer-deps --engine-strict --foreground-scripts --include=optional --prefer-offline --no-audit --no-fund
       - name: Siapkan Hadolint
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/hadolint" https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-Linux-x86_64
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/hadolint" https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64
+          printf '%s  %s\n' 'a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244' "$RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Jalankan Hadolint penuh
@@ -618,20 +681,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ env.CANDIDATE_REVISION }}
+          ref: ${{ github.sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Validasi checkout kandidat
+      - name: Validasi checkout trusted M
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          TRUSTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TRUSTED_SHA"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22.24.0"
-      - name: Cocokkan hasil pekerjaan wajib
+      - name: Cocokkan inventaris pekerjaan wajib dari M
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          SELECTION_JSON: ${{ needs.changes.outputs.selection }}
         run: |
           test "$GITHUB_REF" = refs/heads/main
-          node scripts/ci/verify-required-jobs.ts --mode main --require-security
+          node scripts/ci/verify-required-jobs.ts --mode main --require-security --expected-jobs "$GITHUB_WORKSPACE/infra/ephemeral-staging/config/required-validation-jobs.json"

@@ -26,6 +26,7 @@ import {
 } from "./ephemeral-staging/cache.ts";
 import {
   cleanupInventoryResources,
+  createDockerCleanupAdapter,
   generateStagingOverrides,
   getHostQuarantine,
   heartbeatHostLock,
@@ -51,12 +52,46 @@ import {
 } from "./ephemeral-staging/runtime.ts";
 import {
   approveBuildCachePublication,
+  runIsolatedSupervisedJob,
   runSupervisedJob,
+  runTrustedStagingSuite,
   sanitizeDiagnosticText,
   supervisorPreflight,
   verifyModelCache,
+  waitForRunnerAssignment,
   writeSanitizedDiagnostic,
 } from "./ephemeral-staging/supervisor.ts";
+import {
+  expectationFromProvisioning,
+  fetchRunnerAssignment,
+  readRunnerProvisioningRecord,
+  runnerProvisioningRecordFile,
+  signRunnerProvisioningRecord,
+  verifyRunnerAssignmentEvidence,
+  verifyRunnerAssignmentEvidenceFile,
+  verifySignedRunnerProvisioningRecord,
+} from "./ephemeral-staging/assignment.ts";
+import type {
+  AssignmentExpectation,
+  RunnerProvisioningPayload,
+} from "./ephemeral-staging/assignment.ts";
+import {
+  buildGpuRuntimeSpec,
+  buildJitReceiverVmSpec,
+  createIsolationProof,
+  validateGpuRuntimeSpec,
+  validateIsolationPair,
+  validateJitIsolationProof,
+  validateJitReceiverVmSpec,
+  verifyObservedReceiverVm,
+} from "./ephemeral-staging/isolation.ts";
+import type {
+  GpuRuntimeSpec,
+  JitReceiverVmSpec,
+  ReceiverVmHandle,
+  RunnerVmController,
+} from "./ephemeral-staging/isolation.ts";
+import type { CleanupAdapter, StartedRun } from "./ephemeral-staging/runtime.ts";
 import {
   dockerBuildArgs,
   normalizeCacheBackend,
@@ -65,7 +100,7 @@ import {
   validateBuildArgs,
   validateCacheReference,
 } from "./ci/build-image.ts";
-import { sha256Text } from "./ephemeral-staging/util.ts";
+import { isRecord, sha256Text } from "./ephemeral-staging/util.ts";
 
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
@@ -75,6 +110,18 @@ function withTemp<T>(prefix: string, callback: (root: string) => T): T {
   const root = mkdtempSync(path.join(tmpdir(), prefix));
   try {
     return callback(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function withTempAsync<T>(
+  prefix: string,
+  callback: (root: string) => Promise<T>,
+): Promise<T> {
+  const root = mkdtempSync(path.join(tmpdir(), prefix));
+  try {
+    return await callback(root);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -753,6 +800,88 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(platform.includes("platform_seaweedfs_data"));
     assert.ok(platform.includes("gemastik-777-2-platform_platform_postgres_data"));
     assert.ok(!platform.includes("gemastik_default"));
+    const mapped = generateStagingOverrides({
+      repoRoot: process.cwd(),
+      paths,
+      identity,
+      environment,
+      imageMap: { "platform-api": "gemastik-ci-platform-api:lama" },
+      serviceImages: {
+        "platform-api": "gemastik-ci-platform-api:777-2-abc",
+        "ppid-api": "gemastik-ci-ppid-api:777-2-def",
+      },
+    });
+    const mainMapped = readFileSync(mapped.overrideFiles["main"] ?? "", "utf8");
+    assert.ok(mainMapped.includes('image: "gemastik-ci-platform-api:777-2-abc"'));
+    assert.ok(mainMapped.includes('image: "gemastik-ci-ppid-api:777-2-def"'));
+    assert.ok(mainMapped.includes("pull_policy: never"));
+    assert.ok(mainMapped.includes("build: !reset null"));
+    const platformMapped = readFileSync(mapped.overrideFiles["platform"] ?? "", "utf8");
+    assert.ok(platformMapped.includes('image: "gemastik-ci-platform-api:777-2-abc"'));
+    assert.ok(!platformMapped.includes("ppid-api"));
+    const ollamaMapped = readFileSync(mapped.overrideFiles["ollama"] ?? "", "utf8");
+    assert.ok(!ollamaMapped.includes("gemastik-ci-platform-api"));
+    const plan: unknown = JSON.parse(
+      readFileSync(path.join(paths.configDir, "compose-plan.json"), "utf8"),
+    );
+    assert.ok(isRecord(plan));
+    const components = plan["components"];
+    assert.ok(Array.isArray(components));
+    const mainPlan = components.find(
+      (entry: unknown): entry is Record<string, unknown> =>
+        isRecord(entry) && entry["component"] === "main",
+    );
+    assert.ok(mainPlan);
+    const mainServices = mainPlan["services"];
+    assert.ok(Array.isArray(mainServices));
+    assert.ok(mainServices.includes("platform-api"));
+    assert.ok(mainServices.includes("ppid-api"));
+  });
+});
+
+void test("Cleanup adapter memakai hook VM/JIT dan menolak menghapus path terlindungi", () => {
+  withTemp("ephemeral-cleanup-hooks-", (root) => {
+    const calls: string[] = [];
+    const adapter = createDockerCleanupAdapter({
+      removeVm: (name) => {
+        calls.push(`vm:${name}`);
+        return true;
+      },
+      removeJitRunner: (id) => {
+        calls.push(`jit:${id}`);
+        return true;
+      },
+      resourceExists: (kind) => kind === "vm",
+    });
+    assert.equal(adapter.removeVm?.("vm-1"), true);
+    assert.equal(adapter.removeJitRunner?.("77"), true);
+    assert.deepEqual(calls, ["vm:vm-1", "jit:77"]);
+    assert.equal(adapter.resourceExists?.("vm", "vm-1"), true);
+    assert.equal(createDockerCleanupAdapter().removeVm?.("vm-1"), false);
+    assert.equal(createDockerCleanupAdapter().removeJitRunner?.("77"), false);
+
+    const stateRoot = path.join(root, "state");
+    const workRoot = path.join(root, "runs");
+    const started = startRun({
+      stateRoot,
+      workRoot,
+      runId: "501",
+      runAttempt: 1,
+      sha: SHA_A,
+    });
+    const protectedDir = path.join(started.paths.runRoot, "trusted-cache");
+    mkdirSync(protectedDir, { recursive: true });
+    writeFileSync(path.join(protectedDir, "keep"), "trusted");
+    const inventory = loadRunInventory(stateRoot, started.identity.runKey);
+    assert.ok(inventory);
+    const cleanup = cleanupInventoryResources({
+      inventory,
+      adapter,
+      protectedPaths: [protectedDir],
+    });
+    assert.equal(cleanup.ok, false);
+    assert.equal(readFileSync(path.join(protectedDir, "keep"), "utf8"), "trusted");
+    releaseHostLock(started.hostLock);
   });
 });
 
@@ -1107,6 +1236,1015 @@ void test("Preflight supervisor memeriksa karantina host dan kapasitas", () => {
     });
     assert.equal(blocked.ok, false);
   });
+});
+
+interface AssignmentFixture {
+  receiver: JitReceiverVmSpec;
+  gpu: GpuRuntimeSpec;
+  payload: RunnerProvisioningPayload;
+  expectation: AssignmentExpectation;
+  run: Record<string, unknown>;
+  job: Record<string, unknown>;
+}
+
+function assignmentFixture(runId = "900", runAttempt = "2"): AssignmentFixture {
+  const receiver = buildJitReceiverVmSpec({
+    runId,
+    runAttempt,
+    nonce: "receiver1234",
+  });
+  const gpu = buildGpuRuntimeSpec({
+    runId,
+    runAttempt,
+    nonce: "gpu12345678",
+    gpuDevices: ["1"],
+  });
+  const now = new Date();
+  const runnerName = `gemastik-ephemeral-${runId}-${runAttempt}-receiver1234`;
+  const payload: RunnerProvisioningPayload = {
+    schemaVersion: 1,
+    repositoryId: 123,
+    repositoryFullName: "gemastik2026/gemastik",
+    workflowPath: ".github/workflows/ephemeral-staging.yml",
+    event: "schedule",
+    ref: "refs/heads/main",
+    mainSha: SHA_A,
+    candidateSha: SHA_B,
+    runId,
+    runAttempt,
+    runKey: `${runId}-${runAttempt}`,
+    jobName: "staging",
+    runnerId: 77,
+    runnerName,
+    runnerLabel: receiver.runnerLabel,
+    labels: ["self-hosted", "linux", "x64", receiver.runnerLabel],
+    receiverVmName: receiver.vmName,
+    receiverVmId: "vm-abc",
+    correlationId: `corr-${runId}-${runAttempt}`,
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + 600_000).toISOString(),
+  };
+  const run: Record<string, unknown> = {
+    id: Number(runId),
+    run_attempt: Number(runAttempt),
+    repository: { id: 123, full_name: "gemastik2026/gemastik" },
+    head_repository: { id: 123, full_name: "gemastik2026/gemastik" },
+    path: payload.workflowPath,
+    event: "schedule",
+    head_branch: "main",
+    head_sha: SHA_A,
+    status: "in_progress",
+    display_title: `Nightly (${payload.correlationId ?? ""})`,
+    name: "Nightly",
+  };
+  const job: Record<string, unknown> = {
+    id: 5001,
+    run_id: Number(runId),
+    run_attempt: Number(runAttempt),
+    name: "staging",
+    status: "in_progress",
+    conclusion: null,
+    runner_id: 77,
+    runner_name: runnerName,
+    labels: [...payload.labels],
+    head_sha: SHA_A,
+  };
+  return { receiver, gpu, payload, expectation: expectationFromProvisioning(payload), run, job };
+}
+
+function assignmentFetch(options: {
+  expected: AssignmentExpectation;
+  run?: Record<string, unknown>;
+  jobs?: Record<string, unknown>[];
+  token?: string;
+}): typeof fetch {
+  const token = options.token ?? "read-token";
+  const fixture = assignmentFixture(options.expected.runId, options.expected.runAttempt);
+  const run = options.run ?? fixture.run;
+  const jobs = options.jobs ?? [fixture.job];
+  return (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), `Bearer ${token}`);
+    if (url.includes("/jobs?")) {
+      return Promise.resolve(
+        new Response(JSON.stringify({ total_count: jobs.length, jobs }), { status: 200 }),
+      );
+    }
+    if (
+      url.includes(
+        `/actions/runs/${options.expected.runId}/attempts/${options.expected.runAttempt}`,
+      )
+    ) {
+      return Promise.resolve(new Response(JSON.stringify(run), { status: 200 }));
+    }
+    return Promise.resolve(new Response("tidak ditemukan", { status: 404 }));
+  };
+}
+
+function makeController(
+  receiver: JitReceiverVmSpec,
+  hooks: {
+    observed?: () => unknown;
+    failDestroy?: boolean;
+    removeJit?: boolean;
+  } = {},
+): RunnerVmController & {
+  creates: number;
+  destroys: number;
+  deliveries: number;
+  removedJits: number;
+} {
+  const state = {
+    creates: 0,
+    destroys: 0,
+    deliveries: 0,
+    removedJits: 0,
+  };
+  return {
+    get creates() {
+      return state.creates;
+    },
+    get destroys() {
+      return state.destroys;
+    },
+    get deliveries() {
+      return state.deliveries;
+    },
+    get removedJits() {
+      return state.removedJits;
+    },
+    provisionReceiverVm(spec: JitReceiverVmSpec): ReceiverVmHandle {
+      state.creates += 1;
+      return {
+        vmName: spec.vmName,
+        vmId: "vm-abc",
+        runnerLabel: spec.runnerLabel,
+        nonce: spec.nonce,
+      };
+    },
+    observeReceiverVm(): unknown {
+      return hooks.observed ? hooks.observed() : receiver;
+    },
+    deliverJitConfigOnce(_handle: ReceiverVmHandle, encoded: string): void {
+      state.deliveries += 1;
+      assert.equal(encoded, "encoded-jit-config");
+    },
+    destroyReceiverVm(): { ok: boolean; errors: string[] } {
+      state.destroys += 1;
+      return hooks.failDestroy
+        ? { ok: false, errors: ["gagal memusnahkan VM"] }
+        : { ok: true, errors: [] };
+    },
+    removeJitRegistration(): { ok: boolean; errors: string[] } {
+      state.removedJits += 1;
+      return hooks.removeJit === false
+        ? { ok: false, errors: ["registrasi tersisa"] }
+        : { ok: true, errors: [] };
+    },
+  };
+}
+
+function baseCleanupAdapter(): CleanupAdapter {
+  return {
+    removeComposeProject: () => true,
+    removeContainer: () => true,
+    removeBuilder: () => true,
+    removeImage: () => true,
+    removeNetwork: () => true,
+    removeVolume: () => true,
+    resourceExists: () => false,
+    listRunResources: () => [],
+  };
+}
+
+function gpuProbe(): string {
+  return "1, GPU-bbbb, NVIDIA GeForce RTX 3090, 24576, 0, 24576";
+}
+
+function makeIsolatedOptions(
+  root: string,
+  overrides: Partial<Parameters<typeof runIsolatedSupervisedJob>[0]> = {},
+): Parameters<typeof runIsolatedSupervisedJob>[0] {
+  const runId = typeof overrides.runId === "string" ? overrides.runId : "901";
+  const runAttempt = String(overrides.runAttempt ?? "2");
+  const fixture = assignmentFixture(runId, runAttempt);
+  const options: Parameters<typeof runIsolatedSupervisedJob>[0] = {
+    stateRoot: path.join(root, "state"),
+    workRoot: path.join(root, "runs"),
+    repoRoot: process.cwd(),
+    signingKey: "supervisor-key",
+    runId,
+    runAttempt,
+    sha: SHA_B,
+    baseSha: SHA_A,
+    receiverVm: fixture.receiver,
+    gpuRuntime: fixture.gpu,
+    controller: makeController(fixture.receiver),
+    encodedJitConfig: "encoded-jit-config",
+    expectedJobName: "staging",
+    workflowPath: fixture.payload.workflowPath,
+    event: "schedule",
+    ref: "refs/heads/main",
+    repositoryId: 123,
+    repositoryFullName: "gemastik2026/gemastik",
+    ...(fixture.payload.correlationId ? { correlationId: fixture.payload.correlationId } : {}),
+    runnerId: 77,
+    runnerName: fixture.payload.runnerName,
+    runnerLabel: fixture.payload.runnerLabel,
+    labels: [...fixture.payload.labels],
+    assignment: {
+      token: "read-token",
+      fetchImpl: assignmentFetch({ expected: fixture.expectation }),
+      timeoutMs: 1000,
+      pollIntervalMs: 1,
+      sleep: () => Promise.resolve(),
+    },
+    gpu: {
+      requiredDeviceIds: ["1"],
+      minFreeMemoryMiB: 1024,
+      probe: gpuProbe,
+    },
+    suite: () => ({ checks: [{ name: "build", result: "success" }] }),
+    cleanupAdapter: baseCleanupAdapter(),
+    backend: { provision: () => undefined },
+  };
+  return { ...options, ...overrides };
+}
+
+void test("Verifikasi penugasan runner cocok dengan API GitHub berhalaman dan menolak klaim runner", async () => {
+  const fixture = assignmentFixture();
+  const pages: Record<string, unknown> = {
+    "1": {
+      total_count: 2,
+      jobs: [{ ...fixture.job, id: 4000, name: "prepare", status: "completed" }],
+    },
+    "2": { total_count: 2, jobs: [fixture.job] },
+  };
+  let called = 0;
+  const fetchImpl: typeof fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    called += 1;
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), "Bearer read-token");
+    if (url.includes("/jobs?")) {
+      const page = new URL(url).searchParams.get("page") ?? "1";
+      const body = pages[page] ?? { total_count: 2, jobs: [] };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+    }
+    return Promise.resolve(new Response(JSON.stringify(fixture.run), { status: 200 }));
+  };
+  const result = await fetchRunnerAssignment({
+    fetchImpl,
+    token: "read-token",
+    repositoryFullName: "gemastik2026/gemastik",
+    runId: "900",
+    runAttempt: "2",
+    expected: fixture.expectation,
+    provisioning: fixture.payload,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.classification, "verified");
+  const assignment = result.assignment;
+  assert.ok(assignment);
+  assert.equal(assignment.jobId, 5001);
+  assert.equal(assignment.runnerId, 77);
+  assert.equal(assignment.candidateSha, SHA_B);
+  assert.match(assignment.assignmentDigest, /^[0-9a-f]{64}$/);
+  assert.ok(called >= 3);
+  const wrongClaim = await fetchRunnerAssignment({
+    fetchImpl: assignmentFetch({ expected: fixture.expectation }),
+    token: "read-token",
+    repositoryFullName: "gemastik2026/gemastik",
+    runId: "900",
+    runAttempt: "2",
+    expected: fixture.expectation,
+    provisioning: { ...fixture.payload, candidateSha: SHA_A },
+  });
+  assert.equal(wrongClaim.ok, false);
+  assert.equal(wrongClaim.classification, "fatal");
+});
+
+void test("Verifikasi penugasan gagal tertutup untuk fork, job salah, ambigu, label, timeout, dan API gagal", async () => {
+  const cases: Array<{
+    name: string;
+    run?: Record<string, unknown>;
+    jobs?: Record<string, unknown>[];
+    status?: number;
+    classification: string;
+  }> = [
+    {
+      name: "repo salah",
+      run: {
+        ...assignmentFixture().run,
+        repository: { id: 999, full_name: "orang-lain/repo" },
+      },
+      classification: "fatal",
+    },
+    {
+      name: "head repo fork",
+      run: {
+        ...assignmentFixture().run,
+        head_repository: { id: 999, full_name: "fork/repo" },
+      },
+      classification: "fatal",
+    },
+    {
+      name: "head repository hilang",
+      run: Object.fromEntries(
+        Object.entries(assignmentFixture().run).filter(([key]) => key !== "head_repository"),
+      ),
+      classification: "fatal",
+    },
+    {
+      name: "workflow salah",
+      run: { ...assignmentFixture().run, path: ".github/workflows/lain.yml" },
+      classification: "fatal",
+    },
+    {
+      name: "event pull_request",
+      run: { ...assignmentFixture().run, event: "pull_request" },
+      classification: "fatal",
+    },
+    {
+      name: "ref staging",
+      run: { ...assignmentFixture().run, head_branch: "staging" },
+      classification: "fatal",
+    },
+    {
+      name: "SHA M salah",
+      run: { ...assignmentFixture().run, head_sha: SHA_B },
+      classification: "fatal",
+    },
+    {
+      name: "run id salah",
+      run: { ...assignmentFixture().run, id: 899 },
+      classification: "fatal",
+    },
+    {
+      name: "attempt salah",
+      run: { ...assignmentFixture().run, run_attempt: 1 },
+      classification: "fatal",
+    },
+    {
+      name: "job tidak ada",
+      jobs: [{ ...assignmentFixture().job, name: "lain" }],
+      classification: "pending",
+    },
+    {
+      name: "job ambigu",
+      jobs: [assignmentFixture().job, { ...assignmentFixture().job, id: 5002 }],
+      classification: "fatal",
+    },
+    {
+      name: "job queued",
+      jobs: [{ ...assignmentFixture().job, status: "queued" }],
+      classification: "pending",
+    },
+    {
+      name: "job selesai",
+      jobs: [{ ...assignmentFixture().job, status: "completed", conclusion: "success" }],
+      classification: "fatal",
+    },
+    {
+      name: "runner id salah",
+      jobs: [{ ...assignmentFixture().job, runner_id: 78 }],
+      classification: "fatal",
+    },
+    {
+      name: "runner name salah",
+      jobs: [{ ...assignmentFixture().job, runner_name: "runner-lain" }],
+      classification: "fatal",
+    },
+    {
+      name: "label unik hilang",
+      jobs: [
+        {
+          ...assignmentFixture().job,
+          labels: ["self-hosted", "linux", "x64"],
+        },
+      ],
+      classification: "fatal",
+    },
+    {
+      name: "label berlebih",
+      jobs: [
+        {
+          ...assignmentFixture().job,
+          labels: [...assignmentFixture().payload.labels, "label-lain"],
+        },
+      ],
+      classification: "fatal",
+    },
+    {
+      name: "SHA M job salah",
+      jobs: [{ ...assignmentFixture().job, head_sha: SHA_B }],
+      classification: "fatal",
+    },
+    {
+      name: "campuran run",
+      jobs: [{ ...assignmentFixture().job, run_id: 12345 }],
+      classification: "fatal",
+    },
+    {
+      name: "job id duplikat",
+      jobs: [assignmentFixture().job, { ...assignmentFixture().job }],
+      classification: "fatal",
+    },
+  ];
+  for (const entry of cases) {
+    const fixture = assignmentFixture();
+    const result = await fetchRunnerAssignment({
+      fetchImpl: assignmentFetch({
+        expected: fixture.expectation,
+        ...(entry.run ? { run: entry.run } : {}),
+        ...(entry.jobs ? { jobs: entry.jobs } : {}),
+      }),
+      token: "read-token",
+      repositoryFullName: "gemastik2026/gemastik",
+      runId: "900",
+      runAttempt: "2",
+      expected: fixture.expectation,
+      provisioning: fixture.payload,
+    });
+    assert.equal(result.ok, false, entry.name);
+    assert.equal(result.classification, entry.classification, entry.name);
+  }
+  const fixture = assignmentFixture();
+  const httpError: typeof fetch = () => Promise.resolve(new Response("galat", { status: 500 }));
+  const apiGagal = await fetchRunnerAssignment({
+    fetchImpl: httpError,
+    token: "read-token",
+    repositoryFullName: "gemastik2026/gemastik",
+    runId: "900",
+    runAttempt: "2",
+    expected: fixture.expectation,
+    provisioning: fixture.payload,
+  });
+  assert.equal(apiGagal.ok, false);
+  assert.equal(apiGagal.classification, "error");
+  let clock = 0;
+  const timeoutFetch = assignmentFetch({
+    expected: fixture.expectation,
+    jobs: [{ ...fixture.job, status: "queued" }],
+  });
+  const timeout = await waitForRunnerAssignment({
+    expected: fixture.expectation,
+    provisioning: fixture.payload,
+    token: "read-token",
+    fetchImpl: timeoutFetch,
+    timeoutMs: 100,
+    pollIntervalMs: 30,
+    now: () => clock,
+    sleep: (milliseconds) => {
+      clock += milliseconds;
+      return Promise.resolve();
+    },
+  });
+  assert.equal(timeout.ok, false);
+  assert.equal(timeout.classification, "error");
+  assert.ok(timeout.errors.some((error) => error.includes("Batas waktu")));
+});
+
+void test("Pemisahan VM penerima JIT tanpa GPU dan runtime GPU menolak seluruh konfigurasi berbahaya", () => {
+  const receiver = buildJitReceiverVmSpec({ runId: "900", runAttempt: "2", nonce: "receiver1234" });
+  const gpu = buildGpuRuntimeSpec({
+    runId: "900",
+    runAttempt: "2",
+    nonce: "gpu12345678",
+    gpuDevices: ["1"],
+  });
+  assert.equal(validateJitReceiverVmSpec(receiver).ok, true);
+  assert.equal(validateGpuRuntimeSpec(gpu).ok, true);
+  assert.equal(validateIsolationPair(receiver, gpu).ok, true);
+  const invalidReceivers: Array<[string, Record<string, unknown>]> = [
+    ["GPU perangkat", { gpuDevices: ["0"] }],
+    ["GPU passthrough", { gpuPassthrough: true }],
+    ["mount host", { hostMounts: ["/var/run/docker.sock"] }],
+    ["mount cache", { cacheMounts: ["/mnt/model-storage/ci-cache"] }],
+    ["kredensial App", { appCredentials: ["APP_PRIVATE_KEY"] }],
+    ["socket Docker", { dockerSocket: true }],
+    ["privileged", { privileged: true }],
+    ["LAN produksi", { network: { ...receiver.network, productionLan: true } }],
+    ["jaringan host", { network: { ...receiver.network, hostNetwork: true } }],
+    ["kontrol host", { network: { ...receiver.network, hostControl: true } }],
+    ["egress privat", { network: { ...receiver.network, allowedEgress: ["10.0.0.10"] } }],
+    ["egress lokal", { network: { ...receiver.network, allowedEgress: ["localhost"] } }],
+    ["kanal shell", { controlChannel: { ...receiver.controlChannel, shell: true } }],
+    ["kanal admin", { controlChannel: { ...receiver.controlChannel, mode: "shell" } }],
+    ["tidak disposable", { disposable: false }],
+    ["label tanpa nonce", { runnerLabel: "gemastik-ephemeral-900-2-tetap" }],
+  ];
+  for (const [name, patch] of invalidReceivers) {
+    const candidate = { ...receiver, ...patch };
+    assert.equal(validateJitReceiverVmSpec(candidate).ok, false, name);
+  }
+  const invalidGpus: Array<[string, Record<string, unknown>]> = [
+    ["tidak rootless", { rootless: false }],
+    ["socket Docker host", { hostDockerSocket: true }],
+    ["GPU kosong", { gpuDevices: [] }],
+    ["GPU semua", { gpuDevices: ["all"] }],
+    ["kredensial permanen", { permanentCredentials: ["APP_PRIVATE_KEY"] }],
+    ["mount host", { hostMounts: ["/srv/production"] }],
+    ["LAN produksi", { network: { ...gpu.network, productionLan: true } }],
+    ["jaringan host", { network: { ...gpu.network, hostNetwork: true } }],
+    ["tidak staging only", { stagingOnly: false }],
+  ];
+  for (const [name, patch] of invalidGpus) {
+    assert.equal(validateGpuRuntimeSpec({ ...gpu, ...patch }).ok, false, name);
+  }
+  assert.equal(validateIsolationPair(receiver, { ...gpu, runtimeName: receiver.vmName }).ok, false);
+  assert.equal(validateIsolationPair(receiver, { ...gpu, nonce: receiver.nonce }).ok, false);
+  assert.equal(validateIsolationPair(receiver, { ...gpu, runKey: "901-2" }).ok, false);
+  const handle: ReceiverVmHandle = {
+    vmName: receiver.vmName,
+    vmId: "vm-1",
+    runnerLabel: receiver.runnerLabel,
+    nonce: receiver.nonce,
+  };
+  assert.equal(verifyObservedReceiverVm({ handle, spec: receiver, observed: receiver }).ok, true);
+  assert.equal(
+    verifyObservedReceiverVm({
+      handle,
+      spec: receiver,
+      observed: { ...receiver, gpuDevices: ["0"] },
+    }).ok,
+    false,
+  );
+  const proof = createIsolationProof(receiver, gpu, receiver, true);
+  assert.equal(validateJitIsolationProof(proof).ok, true);
+  assert.equal(validateJitIsolationProof({ ...proof, isolationVerified: false }).ok, false);
+});
+
+void test("Supervisor memverifikasi penugasan sebelum GPU lalu memisahkan VM JIT dari runtime GPU", async () => {
+  await withTempAsync("ephemeral-isolated-", async (root) => {
+    const fixture = assignmentFixture("901", "2");
+    const events: string[] = [];
+    let backendProvisioned = false;
+    let suiteAssignmentDigest = "";
+    const controller = makeController(fixture.receiver);
+    const base = makeIsolatedOptions(root, {
+      controller,
+      backend: {
+        provision() {
+          backendProvisioned = true;
+          events.push("gpu-runtime");
+        },
+      },
+      suite: (started: StartedRun, assignment) => {
+        events.push("suite");
+        suiteAssignmentDigest = assignment.assignmentDigest;
+        assert.equal(started.inventory.status, "ready");
+        return { checks: [{ name: "build", result: "success" }] };
+      },
+    });
+    const fetchImpl = assignmentFetch({ expected: fixture.expectation });
+    const options = {
+      ...base,
+      assignment: {
+        ...base.assignment,
+        fetchImpl: (input: RequestInfo | URL, init?: RequestInit) => {
+          events.push("assignment-api");
+          return fetchImpl(input, init);
+        },
+      },
+    };
+    const result = await runIsolatedSupervisedJob(options);
+    assert.equal(result.promotionAllowed, true);
+    assert.equal(result.jobError, undefined);
+    assert.equal(result.cleanup.ok, true);
+    assert.equal(result.gpuRuntimeProvisioned, true);
+    assert.equal(result.receiverVmDestroyed, true);
+    assert.equal(controller.creates, 1);
+    assert.equal(controller.deliveries, 1);
+    assert.equal(controller.destroys, 1);
+    assert.equal(controller.removedJits, 1);
+    assert.equal(backendProvisioned, true);
+    assert.match(suiteAssignmentDigest, /^[0-9a-f]{64}$/);
+    assert.ok(events.indexOf("assignment-api") < events.indexOf("gpu-runtime"));
+    assert.ok(events.indexOf("gpu-runtime") < events.indexOf("suite"));
+    assert.equal(existsSync(runnerProvisioningRecordFile(options.stateRoot, "901-2")), true);
+    const provisioning = readRunnerProvisioningRecord({
+      stateRoot: options.stateRoot,
+      runKey: "901-2",
+      signingKey: "supervisor-key",
+    });
+    assert.equal(provisioning.ok, true, provisioning.errors.join("; "));
+    assert.equal(provisioning.record?.runnerId, fixture.payload.runnerId);
+    const gate = verifyPromotionGate({
+      stateRoot: options.stateRoot,
+      runId: "901",
+      runAttempt: "2",
+      sha: SHA_B,
+      signingKey: "supervisor-key",
+      checks: [{ name: "build", result: "success" }],
+      mainSha: SHA_A,
+      requireAssignment: true,
+    });
+    assert.equal(gate.ok, true, gate.errors.join("; "));
+    const evidenceFile = path.join(options.stateRoot, "evidence", "901-2.assignment.json");
+    const verified = verifyRunnerAssignmentEvidenceFile({
+      stateRoot: options.stateRoot,
+      runKey: "901-2",
+      signingKey: "supervisor-key",
+      expected: { runId: "901", runAttempt: "2", candidateSha: SHA_B, mainSha: SHA_A },
+    });
+    assert.equal(verified.ok, true);
+    assert.equal(existsSync(evidenceFile), true);
+    const tampered: unknown = JSON.parse(readFileSync(evidenceFile, "utf8"));
+    assert.ok(isRecord(tampered));
+    tampered["runnerId"] = 999;
+    assert.equal(
+      verifyRunnerAssignmentEvidence(tampered, {
+        signingKey: "supervisor-key",
+        expected: { runId: "901", runAttempt: "2", candidateSha: SHA_B, mainSha: SHA_A },
+      }).ok,
+      false,
+    );
+  });
+});
+
+void test("Supervisor memblokir GPU, memusnahkan VM, dan membatalkan lease saat penugasan gagal atau timeout", async () => {
+  const scenarios: Array<{
+    name: string;
+    fetchFactory: (expected: AssignmentExpectation) => typeof fetch;
+    timeoutMs?: number;
+    clock?: boolean;
+  }> = [
+    {
+      name: "runner salah",
+      fetchFactory: (expected) =>
+        assignmentFetch({
+          expected,
+          jobs: [{ ...assignmentFixture().job, runner_id: 999 }],
+        }),
+    },
+    {
+      name: "job ambigu",
+      fetchFactory: (expected) =>
+        assignmentFetch({
+          expected,
+          jobs: [assignmentFixture().job, { ...assignmentFixture().job, id: 5002 }],
+        }),
+    },
+    {
+      name: "API gagal",
+      fetchFactory: () => () => Promise.resolve(new Response("galat", { status: 503 })),
+    },
+    {
+      name: "timeout antre",
+      timeoutMs: 60,
+      clock: true,
+      fetchFactory: (expected) =>
+        assignmentFetch({
+          expected,
+          jobs: [{ ...assignmentFixture().job, status: "queued" }],
+        }),
+    },
+  ];
+  for (const scenario of scenarios) {
+    await withTempAsync("ephemeral-isolated-fail-", async (root) => {
+      const fixture = assignmentFixture("902", "2");
+      let backendProvisioned = false;
+      let suiteCalled = false;
+      const controller = makeController(fixture.receiver);
+      let clock = 0;
+      const base = makeIsolatedOptions(root, {
+        runId: "902",
+        runAttempt: "2",
+        receiverVm: fixture.receiver,
+        gpuRuntime: fixture.gpu,
+        controller,
+        assignment: {
+          token: "read-token",
+          fetchImpl: scenario.fetchFactory(fixture.expectation),
+          timeoutMs: scenario.timeoutMs ?? 1000,
+          pollIntervalMs: 10,
+          sleep: (milliseconds) => {
+            clock += milliseconds;
+            return Promise.resolve();
+          },
+          now: () => clock,
+        },
+        backend: {
+          provision() {
+            backendProvisioned = true;
+          },
+        },
+        suite: () => {
+          suiteCalled = true;
+          return { checks: [{ name: "build", result: "success" }] };
+        },
+      });
+      const result = await runIsolatedSupervisedJob(base);
+      assert.equal(result.promotionAllowed, false, scenario.name);
+      assert.equal(backendProvisioned, false, scenario.name);
+      assert.equal(suiteCalled, false, scenario.name);
+      assert.equal(result.gpuRuntimeProvisioned, false, scenario.name);
+      assert.equal(controller.creates, 1, scenario.name);
+      assert.equal(controller.destroys, 1, scenario.name);
+      assert.equal(controller.removedJits, 1, scenario.name);
+      assert.equal(
+        result.cleanup.ok,
+        true,
+        `${scenario.name}: ${result.cleanup.residue.join("; ")}`,
+      );
+      assert.ok(
+        result.checks.some((check) => check.result === "failure"),
+        scenario.name,
+      );
+      const gate = verifyPromotionGate({
+        stateRoot: base.stateRoot,
+        runId: "902",
+        runAttempt: "2",
+        sha: SHA_B,
+        signingKey: "supervisor-key",
+        checks: [{ name: "build", result: "success" }],
+      });
+      assert.equal(gate.ok, false, scenario.name);
+      assert.ok(
+        gate.errors.some((error) => error.includes("penugasan")),
+        scenario.name,
+      );
+      const inventory = loadRunInventory(base.stateRoot, "902-2");
+      assert.equal(inventory?.status, "cleaned", scenario.name);
+    });
+  }
+});
+
+void test("Isolasi VM tidak terbukti gagal sebelum GPU dan isolasi tidak valid tidak membuat resource", async () => {
+  await withTempAsync("ephemeral-isolated-proof-", async (root) => {
+    const fixture = assignmentFixture("903", "2");
+    let backendProvisioned = false;
+    const controller = makeController(fixture.receiver, {
+      observed: () => ({ ...fixture.receiver, hostMounts: ["/srv/production"] }),
+    });
+    const base = makeIsolatedOptions(root, {
+      runId: "903",
+      runAttempt: "2",
+      receiverVm: fixture.receiver,
+      gpuRuntime: fixture.gpu,
+      controller,
+      backend: {
+        provision() {
+          backendProvisioned = true;
+        },
+      },
+    });
+    const failed = await runIsolatedSupervisedJob(base);
+    assert.equal(failed.promotionAllowed, false);
+    assert.equal(backendProvisioned, false);
+    assert.equal(controller.creates, 1);
+    assert.equal(controller.destroys, 1);
+    assert.equal(failed.gpuRuntimeProvisioned, false);
+    assert.equal(failed.cleanup.ok, true);
+  });
+  await withTempAsync("ephemeral-isolated-invalid-", async (root) => {
+    const fixture = assignmentFixture("904", "2");
+    let controllerCreated = 0;
+    let backendProvisioned = false;
+    const controller = makeController(fixture.receiver);
+    const options = makeIsolatedOptions(root, {
+      runId: "904",
+      runAttempt: "2",
+      receiverVm: { ...fixture.receiver, gpuDevices: ["0"] },
+      gpuRuntime: fixture.gpu,
+      controller: {
+        ...controller,
+        provisionReceiverVm(spec) {
+          controllerCreated += 1;
+          return controller.provisionReceiverVm(spec);
+        },
+      },
+      backend: {
+        provision() {
+          backendProvisioned = true;
+        },
+      },
+    });
+    await assert.rejects(() => runIsolatedSupervisedJob(options), /gpuDevices harus kosong/);
+    assert.equal(controllerCreated, 0);
+    assert.equal(backendProvisioned, false);
+    assert.equal(
+      existsSync(path.join(options.stateRoot, "runs", "904-2", "inventory.json")),
+      false,
+    );
+  });
+});
+
+void test("Supervisor menjalankan suite tetap dari pengendali tanpa mewarisi environment runner", () => {
+  withTemp("ephemeral-trusted-suite-", (root) => {
+    const controllerRoot = path.join(root, "controller");
+    const candidateDir = path.join(root, "candidate");
+    const runRoot = path.join(root, "run");
+    const output = path.join(root, "staging-evidence.json");
+    writeFile(path.join(controllerRoot, "scripts", "staging-suite.ts"), "// suite tepercaya\n");
+    mkdirSync(candidateDir, { recursive: true });
+    mkdirSync(runRoot, { recursive: true });
+    const identity = {
+      runId: "100",
+      runAttempt: "2",
+      mainSha: SHA_A,
+      candidateSha: SHA_B,
+      repositoryFullName: "gemastik2026/gemastik",
+      repositoryId: 123,
+      correlationId: "corr-100-2",
+      mode: "warm" as const,
+      assignmentDigest: "e".repeat(64),
+      receiverVmName: "gemastik-jit-100-2-abc",
+      gpuRuntimeName: "gemastik-gpu-100-2-def",
+    };
+    const seen: Array<{ env: Record<string, string>; args: string[] }> = [];
+    const success = runTrustedStagingSuite({
+      runner: {
+        run(_command, args, options) {
+          seen.push({ args, env: options?.env ?? {} });
+          assert.equal(options?.env?.["RUNNER_NAME"], undefined);
+          assert.equal(options?.env?.["GITHUB_ACTIONS"], undefined);
+          writeFile(
+            output,
+            JSON.stringify({
+              candidateSha: SHA_B,
+              expectedMainSha: SHA_A,
+              runId: "100",
+              runAttempt: "2",
+              assignmentDigest: identity.assignmentDigest,
+              execution: {
+                runtime: "supervisor-gpu-runtime",
+                receiverVm: identity.receiverVmName,
+                gpuRuntime: identity.gpuRuntimeName,
+                runnerVmSeparated: true,
+              },
+              checks: [{ name: "build", status: "success" }],
+            }),
+          );
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      },
+      controllerRoot,
+      candidateDir,
+      runRoot,
+      outputFile: output,
+      identity,
+    });
+    assert.equal(success.error, undefined);
+    assert.deepEqual(success.checks, [{ name: "build", result: "success" }]);
+    const firstRun = seen[0];
+    assert.ok(firstRun);
+    assert.equal(
+      firstRun.args.includes(path.join(controllerRoot, "scripts", "staging-suite.ts")),
+      true,
+    );
+    assert.equal(firstRun.env["STAGING_EXECUTION_RUNTIME"], "supervisor-gpu-runtime");
+    const mismatch = runTrustedStagingSuite({
+      runner: {
+        run() {
+          writeFile(
+            output,
+            JSON.stringify({
+              candidateSha: SHA_A,
+              expectedMainSha: SHA_A,
+              runId: "100",
+              runAttempt: "2",
+              assignmentDigest: identity.assignmentDigest,
+              execution: {
+                runtime: "supervisor-gpu-runtime",
+                receiverVm: identity.receiverVmName,
+                gpuRuntime: identity.gpuRuntimeName,
+                runnerVmSeparated: true,
+              },
+              checks: [{ name: "build", status: "success" }],
+            }),
+          );
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      },
+      controllerRoot,
+      candidateDir,
+      runRoot,
+      outputFile: output,
+      identity,
+    });
+    assert.match(mismatch.error ?? "", /tidak terikat/);
+    const failed = runTrustedStagingSuite({
+      runner: {
+        run() {
+          return { status: 1, stdout: "", stderr: "gagal" };
+        },
+      },
+      controllerRoot,
+      candidateDir,
+      runRoot,
+      outputFile: output,
+      identity,
+    });
+    assert.match(failed.error ?? "", /suite staging gagal/);
+  });
+});
+
+void test("Suite tepercaya meneruskan env aman, DOCKER_HOST rootless, dan timeout 160 menit", () => {
+  withTemp("ephemeral-trusted-env-", (root) => {
+    const controllerRoot = path.join(root, "controller");
+    const candidateDir = path.join(root, "candidate");
+    const runRoot = path.join(root, "run");
+    const output = path.join(root, "staging-evidence.json");
+    writeFile(path.join(controllerRoot, "scripts", "staging-suite.ts"), "// suite tepercaya\n");
+    mkdirSync(candidateDir, { recursive: true });
+    mkdirSync(runRoot, { recursive: true });
+    const identity = {
+      runId: "100",
+      runAttempt: "2",
+      mainSha: SHA_A,
+      candidateSha: SHA_B,
+      repositoryFullName: "gemastik2026/gemastik",
+      repositoryId: 123,
+      correlationId: "corr-100-2",
+      mode: "warm" as const,
+      assignmentDigest: "e".repeat(64),
+      receiverVmName: "gemastik-jit-100-2-abc",
+      gpuRuntimeName: "gemastik-gpu-100-2-def",
+    };
+    let seenEnv: Record<string, string> = {};
+    let seenTimeout: number | undefined;
+    const result = runTrustedStagingSuite({
+      runner: {
+        run(_command, _args, options) {
+          seenEnv = options?.env ?? {};
+          seenTimeout = options?.timeoutMs;
+          writeFile(
+            output,
+            JSON.stringify({
+              candidateSha: SHA_B,
+              expectedMainSha: SHA_A,
+              runId: "100",
+              runAttempt: "2",
+              assignmentDigest: identity.assignmentDigest,
+              execution: {
+                runtime: "supervisor-gpu-runtime",
+                receiverVm: identity.receiverVmName,
+                gpuRuntime: identity.gpuRuntimeName,
+                runnerVmSeparated: true,
+              },
+              checks: [{ name: "build", status: "success" }],
+            }),
+          );
+          return { status: 0, stdout: "", stderr: "" };
+        },
+      },
+      controllerRoot,
+      candidateDir,
+      runRoot,
+      outputFile: output,
+      identity,
+      dockerHost: "unix:///run/user/1000/docker.sock",
+      extraEnv: {
+        E2E_CONTROLLED_PAGE_URL: "http://controlled.synthetic.test/berita-100-2",
+        STAGING_OLLAMA_TAGS_URL: "http://127.0.0.1:11434/api/tags",
+        APP_PRIVATE_KEY: "rahasia-app",
+        SUPERVISOR_SIGNING_KEY: "rahasia-hmac",
+        SUPERVISOR_SSH_KEY: "rahasia-ssh",
+        GITHUB_TOKEN: "rahasia-token",
+        RUNNER_NAME: "runner-terlarang",
+      },
+    });
+    assert.equal(result.error, undefined);
+    assert.equal(seenTimeout, 160 * 60 * 1000);
+    assert.equal(seenEnv["DOCKER_HOST"], "unix:///run/user/1000/docker.sock");
+    assert.equal(
+      seenEnv["E2E_CONTROLLED_PAGE_URL"],
+      "http://controlled.synthetic.test/berita-100-2",
+    );
+    for (const forbidden of [
+      "APP_PRIVATE_KEY",
+      "SUPERVISOR_SIGNING_KEY",
+      "SUPERVISOR_SSH_KEY",
+      "GITHUB_TOKEN",
+      "RUNNER_NAME",
+    ]) {
+      assert.equal(seenEnv[forbidden], undefined, forbidden);
+    }
+    assert.ok((seenEnv["NPM_CONFIG_CACHE"] ?? "").startsWith(runRoot));
+    assert.ok((seenEnv["PLAYWRIGHT_BROWSERS_PATH"] ?? "").startsWith(runRoot));
+  });
+});
+
+void test("Rekaman provisioning bertanda tangan menolak perubahan dan masa berlaku habis", () => {
+  const fixture = assignmentFixture();
+  const record = signRunnerProvisioningRecord(fixture.payload, "supervisor-key");
+  assert.equal(verifySignedRunnerProvisioningRecord(record, "supervisor-key", new Date()).ok, true);
+  assert.equal(
+    verifySignedRunnerProvisioningRecord({ ...record, runnerId: 99 }, "supervisor-key", new Date())
+      .ok,
+    false,
+  );
+  assert.equal(
+    verifySignedRunnerProvisioningRecord(
+      record,
+      "supervisor-key",
+      new Date(Date.parse(record.expiresAt) + 1_000),
+    ).ok,
+    false,
+  );
 });
 
 void test("Opsi backend cache build-image mempertahankan gha dan mendukung server", () => {
