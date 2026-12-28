@@ -2,6 +2,7 @@ import { expect, test } from "playwright/test";
 import {
   config,
   isRecord,
+  isUnknownArray,
   loginPlatform,
   platformRequest,
   responseJson,
@@ -14,7 +15,7 @@ async function fetchMockEventTypes(url: string): Promise<Record<string, number>>
   const response = await fetch(`${url}/__events`, { signal: AbortSignal.timeout(5_000) });
   if (!response.ok) return {};
   const raw: unknown = await response.json();
-  if (!isRecord(raw) || !Array.isArray(raw["events"])) return {};
+  if (!isRecord(raw) || !isUnknownArray(raw["events"])) return {};
   return raw["events"].reduce<Record<string, number>>((accumulator, event) => {
     if (!isRecord(event) || typeof event["type"] !== "string") return accumulator;
     accumulator[event["type"]] = (accumulator[event["type"]] ?? 0) + 1;
@@ -66,7 +67,7 @@ test("Knowledge dan AI: PDF sintetis diekstrak, diindeks, ditemukan lewat chat d
     expect(collectionResponse.ok(), "koleksi knowledge tidak dapat dibaca").toBeTruthy();
     const collectionRaw = await responseJson(collectionResponse);
     const items: unknown[] =
-      isRecord(collectionRaw) && Array.isArray(collectionRaw["items"])
+      isRecord(collectionRaw) && isUnknownArray(collectionRaw["items"])
         ? collectionRaw["items"]
         : [];
     const sourceItem = items.find(

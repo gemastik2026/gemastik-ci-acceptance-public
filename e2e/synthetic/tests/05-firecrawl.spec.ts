@@ -2,6 +2,7 @@ import { expect, test } from "playwright/test";
 import {
   config,
   isRecord,
+  isUnknownArray,
   loginPlatform,
   platformRequest,
   responseJson,
@@ -15,7 +16,7 @@ async function mockEvents(url: string): Promise<Record<string, number>> {
   const response = await fetch(`${url}/__events`, { signal: AbortSignal.timeout(5_000) });
   if (!response.ok) return {};
   const raw: unknown = await response.json();
-  if (!isRecord(raw) || !Array.isArray(raw["events"])) return {};
+  if (!isRecord(raw) || !isUnknownArray(raw["events"])) return {};
   return raw["events"].reduce<Record<string, number>>((accumulator, event) => {
     if (!isRecord(event) || typeof event["type"] !== "string") return accumulator;
     accumulator[event["type"]] = (accumulator[event["type"]] ?? 0) + 1;
@@ -69,7 +70,7 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
         const raw = await responseJson(response);
         if (!isRecord(raw) || !isRecord(raw["results"])) return false;
         const itemsValue: unknown = raw["results"]["items"];
-        if (!Array.isArray(itemsValue)) return false;
+        if (!isUnknownArray(itemsValue)) return false;
         const items: unknown[] = itemsValue;
         const pending = items.find(
           (item) =>
@@ -111,7 +112,7 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
         if (!response.ok()) return false;
         const raw = await responseJson(response);
         if (!isRecord(raw)) return false;
-        const links: unknown[] = Array.isArray(raw["knowledgeLinks"]) ? raw["knowledgeLinks"] : [];
+        const links: unknown[] = isUnknownArray(raw["knowledgeLinks"]) ? raw["knowledgeLinks"] : [];
         const link = links.find((item) => isRecord(item) && typeof item["sourceId"] === "string");
         if (!isRecord(link) || typeof link["sourceId"] !== "string") return false;
         sourceId = link["sourceId"];
@@ -125,13 +126,19 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
       500,
     );
 
+    const scrapeSource = { published: false };
     await waitFor(
-      "knowledge dari scrape siap diterbitkan",
+      "knowledge dari scrape siap terbit",
       async () => {
         const response = await platformRequest(adminContext, `/platform/knowledge/${sourceId}`);
         if (!response.ok()) return false;
         const raw = await responseJson(response);
-        return isRecord(raw) && raw["availableAction"] === "publish";
+        if (!isRecord(raw)) return false;
+        if (typeof raw["activeRevisionId"] === "string" && raw["activeRevisionId"].length > 0) {
+          scrapeSource.published = true;
+          return true;
+        }
+        return raw["availableAction"] === "publish";
       },
       120_000,
       500,
@@ -141,7 +148,9 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
       waitUntil: "domcontentloaded",
       timeout: 60_000,
     });
-    await adminPage.getByRole("button", { name: "Publish", exact: true }).click();
+    if (!scrapeSource.published) {
+      await adminPage.getByRole("button", { name: "Publish", exact: true }).click();
+    }
     await waitFor(
       "knowledge dari scrape terbit",
       async () => {
@@ -157,6 +166,8 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
       120_000,
       500,
     );
+    await adminPage.reload({ waitUntil: "domcontentloaded" });
+    await adminPage.getByText("Published", { exact: true }).first().waitFor({ timeout: 30_000 });
     expect(resultId).not.toBe("");
   } finally {
     await adminContext.close();

@@ -602,7 +602,10 @@ void test("Base tidak tersedia atau diff tidak valid memilih cakupan penuh", () 
     assert.ok(missing.jobs.pr.includes("lint"));
     const main = analyzeImpact({ root, mode: "main", head: base });
     assert.equal(main.fullCoverage, true);
+    assert.equal(main.compareHeadTree, base);
     assert.deepEqual(main.workspaces, [...WORKSPACE_IDS].sort());
+    assert.ok(main.suites.unit.includes("systems/ai-plane:pytest"));
+    assert.ok(main.suites.integration.includes("systems/platform/api:postgres-integration"));
     assert.equal(main.jobs.main.includes("images"), false);
     assert.ok(main.jobs.main.includes("build-definition"));
   } finally {

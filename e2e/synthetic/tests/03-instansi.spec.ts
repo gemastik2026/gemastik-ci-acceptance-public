@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { expect, request, test } from "playwright/test";
-import { config, isRecord, responseJson } from "../helpers/harness.ts";
+import { config, isRecord, isUnknownArray, responseJson } from "../helpers/harness.ts";
 import { documentPayload, PNG_BYTES, syntheticNik, syntheticPdf } from "../fixtures.ts";
 
 async function connectMcp(
@@ -73,7 +73,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
       "dukcapil validate kosong",
     );
     expect(emptyDukcapil["valid"]).toBe(false);
-    expect(Array.isArray(emptyDukcapil["missing_fields"])).toBeTruthy();
+    expect(isUnknownArray(emptyDukcapil["missing_fields"])).toBeTruthy();
 
     const nik = syntheticNik(cfg.runId);
     const dukKey = randomUUID();
@@ -123,7 +123,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
       }),
       "dukcapil status",
     );
-    const dukItems: unknown[] = Array.isArray(dukStatus["items"]) ? dukStatus["items"] : [];
+    const dukItems: unknown[] = isUnknownArray(dukStatus["items"]) ? dukStatus["items"] : [];
     expect(dukItems.length).toBe(1);
     const dukItem = dukItems[0];
     if (!isRecord(dukItem)) throw new Error("Item status Dukcapil tidak valid");
@@ -136,7 +136,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
     expect(dukDetail.ok(), "detail admin Dukcapil gagal").toBeTruthy();
     const dukDetailRaw: unknown = await responseJson(dukDetail);
     if (!isRecord(dukDetailRaw)) throw new Error("Detail Dukcapil bukan objek");
-    const dukAdminDocuments: unknown[] = Array.isArray(dukDetailRaw["documents"])
+    const dukAdminDocuments: unknown[] = isUnknownArray(dukDetailRaw["documents"])
       ? dukDetailRaw["documents"]
       : [];
     const dukDocument = dukAdminDocuments.find(isRecord);
@@ -160,7 +160,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
       "dpmptsp validate kosong",
     );
     expect(emptyDpm["valid"]).toBe(false);
-    expect(Array.isArray(emptyDpm["missing_fields"])).toBeTruthy();
+    expect(isUnknownArray(emptyDpm["missing_fields"])).toBeTruthy();
     const dpmNik = syntheticNik(cfg.runId);
     const pdf = syntheticPdf(`Surat penelitian sintetis ${cfg.runId}.`);
     const dpmPayload = {
@@ -215,7 +215,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
       }),
       "dpmptsp status",
     );
-    const dpmItems: unknown[] = Array.isArray(dpmStatus["items"]) ? dpmStatus["items"] : [];
+    const dpmItems: unknown[] = isUnknownArray(dpmStatus["items"]) ? dpmStatus["items"] : [];
     expect(dpmItems.length).toBe(1);
     const dpmItem = dpmItems[0];
     if (!isRecord(dpmItem)) throw new Error("Item status DPMPTSP tidak valid");
@@ -228,7 +228,7 @@ test("Dukcapil dan DPMPTSP memvalidasi formulir, menerima pengajuan, menampilkan
     expect(dpmDetail.ok(), "detail admin DPMPTSP gagal").toBeTruthy();
     const dpmDetailRaw: unknown = await responseJson(dpmDetail);
     if (!isRecord(dpmDetailRaw)) throw new Error("Detail DPMPTSP bukan objek");
-    const dpmAdminDocuments: unknown[] = Array.isArray(dpmDetailRaw["documents"])
+    const dpmAdminDocuments: unknown[] = isUnknownArray(dpmDetailRaw["documents"])
       ? dpmDetailRaw["documents"]
       : [];
     const dpmDocument = dpmAdminDocuments.find(isRecord);

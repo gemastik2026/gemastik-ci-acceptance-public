@@ -192,20 +192,10 @@ function writeOverride(
     if (port !== undefined) {
       lines.push("    ports: !override");
       lines.push(`      - "127.0.0.1:${String(port)}:${String(portTarget(service))}"`);
-    } else if (["platform-db", "platform-seaweedfs-s3"].includes(service)) {
-      lines.push("    ports: !override");
-      lines.push(`      - "127.0.0.1:${String(port)}:${String(portTarget(service))}"`);
     }
   }
   for (const [service, port] of Object.entries(input.ports)) {
-    if (
-      Object.hasOwn(input.images, service) &&
-      service !== "platform-db" &&
-      service !== "platform-seaweedfs-s3"
-    ) {
-      continue;
-    }
-    if (service === "platform-db" || service === "platform-seaweedfs-s3") continue;
+    if (Object.hasOwn(input.images, service)) continue;
     lines.push(`  ${service}:`);
     lines.push("    ports: !override");
     lines.push(`      - "127.0.0.1:${String(port)}:${String(portTarget(service))}"`);
@@ -497,6 +487,26 @@ export async function startLocalStack(options: LocalStackOptions): Promise<Local
       }
       if (residualNetworks) {
         docker(["network", "rm", ...residualNetworks.split(/\s+/)], fullEnv, true);
+      }
+      const remainingContainers = docker(
+        ["ps", "-aq", "--filter", `label=com.docker.compose.project=${projectName}`],
+        fullEnv,
+        true,
+      ).stdout.trim();
+      const remainingVolumes = docker(
+        ["volume", "ls", "-q", "--filter", `label=com.docker.compose.project=${projectName}`],
+        fullEnv,
+        true,
+      ).stdout.trim();
+      const remainingNetworks = docker(
+        ["network", "ls", "-q", "--filter", `label=com.docker.compose.project=${projectName}`],
+        fullEnv,
+        true,
+      ).stdout.trim();
+      if (remainingContainers || remainingVolumes || remainingNetworks) {
+        throw new Error(
+          `Residu stack sintetis tersisa: containers=${remainingContainers || "-"} volumes=${remainingVolumes || "-"} networks=${remainingNetworks || "-"}`,
+        );
       }
     } finally {
       if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });

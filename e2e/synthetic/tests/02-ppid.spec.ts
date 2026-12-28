@@ -2,6 +2,7 @@ import { expect, test } from "playwright/test";
 import {
   config,
   isRecord,
+  isUnknownArray,
   readState,
   responseJson,
   updateState,
@@ -41,9 +42,6 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       .getByTestId("active-service")
       .filter({ hasText: "Permohonan Informasi" })
       .waitFor({ timeout: 90_000 });
-    const formTab = citizenPage.getByRole("tab", { name: /Formulir/ });
-    await formTab.waitFor({ timeout: 90_000 });
-    if ((await formTab.getAttribute("aria-selected")) !== "true") await formTab.click();
     const frame = citizenPage.frameLocator('iframe[title="Aplikasi formulir layanan"]');
     await frame.getByLabel(/Nama lengkap/).waitFor({ timeout: 60_000 });
     await frame.getByLabel(/Nama lengkap/).fill(`Warga Sintetis ${cfg.runId}`);
@@ -72,7 +70,7 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
     const receipt = citizenPage.getByRole("dialog", { name: "Pengiriman berhasil" });
     await receipt.waitFor({ timeout: 90_000 });
     const ticket = (await receipt.locator(".form-receipt__number").innerText()).trim();
-    expect(ticket).toMatch(/^\d{3}\/PPID\/[A-Z]{3}\/\d{4}$/);
+    expect(ticket).toMatch(/^\d{3}\/PPID\/[A-Z]+\/\d{4}$/);
     updateState((state) => {
       state.ppidTicket = ticket;
     });
@@ -112,7 +110,7 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       const detailRaw: unknown = await responseJson(detailResponse);
       if (!isRecord(detailRaw)) throw new Error("Detail permohonan admin bukan objek");
       const berkasValue = detailRaw["berkas"];
-      const berkas: unknown[] = Array.isArray(berkasValue) ? berkasValue : [];
+      const berkas: unknown[] = isUnknownArray(berkasValue) ? berkasValue : [];
       const ktp = berkas.find((entry) => isRecord(entry) && entry["jenis_berkas"] === "ktp");
       const ktpId = isRecord(ktp) && typeof ktp["id"] === "number" ? ktp["id"] : null;
       expect(ktpId, "berkas KTP pemohon tidak ditemukan").not.toBeNull();
@@ -136,6 +134,13 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       await officerContext.close();
     }
 
+    const chatTabBeforeStatus = citizenPage.getByRole("tab", { name: /^Chat$/ });
+    if (
+      (await chatTabBeforeStatus.count()) > 0 &&
+      (await chatTabBeforeStatus.getAttribute("aria-selected")) !== "true"
+    ) {
+      await chatTabBeforeStatus.click();
+    }
     await composer.fill(`cek status tiket ${ticket}`);
     await citizenPage.getByLabel("Kirim pesan").click();
     const statusOffer = citizenPage

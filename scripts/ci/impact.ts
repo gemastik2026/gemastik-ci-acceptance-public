@@ -971,6 +971,7 @@ export function analyzeImpact({
       compareHeadTree = headCommit;
       changes = diffFiles(root, parent, headCommit);
     } else {
+      if (headCommit) compareHeadTree = headCommit;
       changes = [];
     }
   } else {

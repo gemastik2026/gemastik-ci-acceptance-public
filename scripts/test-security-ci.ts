@@ -115,6 +115,10 @@ void test("Full validation hanya dipicu dispatch main dengan input eksplisit", (
   const security = readFileSync(".github/workflows/security.yml", "utf8");
   assert.ok(security.includes("      candidate_sha:\n"));
   assert.ok(security.includes("      base_sha:\n"));
+  assert.ok(workflow.includes("  CANDIDATE_REVISION: ${{ inputs.candidate_sha }}"));
+  assert.ok(workflow.includes("          ref: ${{ env.CANDIDATE_REVISION }}"));
+  assert.ok(security.includes("  CANDIDATE_REVISION: ${{ inputs.candidate_sha }}"));
+  assert.ok(security.includes("          ref: ${{ env.CANDIDATE_REVISION }}"));
   const securityCheckouts = security.match(/uses: actions\/checkout@/g) ?? [];
   const securityChecks = security.match(/Validasi checkout kandidat/g) ?? [];
   assert.equal(securityCheckouts.length, securityChecks.length);

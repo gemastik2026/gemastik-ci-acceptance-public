@@ -72,10 +72,9 @@ assert.ok(
 );
 assert.ok(
   verifyWorkflowSafety({
-    [mainWorkflow]: source(mainWorkflow).replaceAll(
-      'test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"',
-      "true",
-    ),
+    [mainWorkflow]: source(mainWorkflow)
+      .split('test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"')
+      .join("true"),
   }).length,
 );
 assert.ok(
@@ -93,14 +92,21 @@ assert.ok(
     [securityWorkflow]: source(securityWorkflow).replace("candidate_sha:", "kandidat:"),
   }).length,
 );
+assert.ok(
+  verifyWorkflowSafety({
+    [securityWorkflow]: source(securityWorkflow).replace(
+      "ref: ${{ env.CANDIDATE_REVISION }}",
+      "ref: ${{ inputs.candidate_sha }}",
+    ),
+  }).length,
+);
 const trustedWorkflow = ".github/workflows/trusted-quality.yml";
 assert.deepEqual(verifyWorkflowSafety({ [trustedWorkflow]: source(trustedWorkflow) }), []);
 assert.ok(
   verifyWorkflowSafety({
-    [trustedWorkflow]: source(trustedWorkflow).replaceAll(
-      '.base.ref == "staging"',
-      '.base.ref == "main"',
-    ),
+    [trustedWorkflow]: source(trustedWorkflow)
+      .split('.base.ref == "staging"')
+      .join('.base.ref == "main"'),
   }).length,
 );
 assert.ok(

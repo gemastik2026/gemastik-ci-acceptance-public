@@ -62,28 +62,7 @@ export function syntheticPdf(text: string): Buffer {
   return Buffer.concat(chunks);
 }
 
-export function syntheticPdfBytes(runId: string): Buffer {
-  const token = knowledgeToken(runId);
-  return syntheticPdf(
-    `Kebijakan Sintetis ${token}. Ringkasan resmi untuk pengujian end to end tanpa data nyata.`,
-  );
-}
-
-export function controlledPageHtml(runId: string): string {
-  const token = controlledPageToken(runId);
-  return [
-    "<!doctype html>",
-    '<html lang="id"><head><meta charset="utf-8" />',
-    `<title>Berita Kendali Sintetis ${runId}</title>`,
-    `<meta name="description" content="Halaman uji terkendali ${token}" />`,
-    "</head><body>",
-    `<main><h1>Berita Kendali Sintetis</h1><p>Penanda halaman: ${token}.</p>`,
-    "<p>Konten ini disajikan oleh server halaman yang dikendalikan tim pengujian.</p></main>",
-    "</body></html>",
-  ].join("\n");
-}
-
-export function sha256Hex(value: string | Uint8Array): string {
+function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
@@ -106,28 +85,5 @@ export function documentPayload(
     size_bytes: bytes.length,
     data: bytes.toString("base64"),
     sha256: sha256Hex(bytes),
-  };
-}
-
-export function syntheticPpidForm(runId: string): {
-  fullName: string;
-  nik: string;
-  address: string;
-  job: string;
-  phone: string;
-  email: string;
-  details: string;
-  purpose: string;
-} {
-  const suffix = runId.toLowerCase();
-  return {
-    fullName: `Warga Sintetis ${suffix}`,
-    nik: syntheticNik(runId),
-    address: "Jalan Sintetis Nomor 1, Bojonegoro",
-    job: "Penguji Perangkat Lunak",
-    phone: "081234567890",
-    email: `warga-${suffix}@example.test`,
-    details: `Permohonan informasi sintetis ${runId} untuk verifikasi alur mandiri.`,
-    purpose: "Pengujian end to end pada lingkungan sintetis",
   };
 }

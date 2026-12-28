@@ -189,6 +189,15 @@ void test("cakupan statis membandingkan inventaris Git dengan compiler dan lint"
     const extra = await verifyStaticCoverage(root);
     assert.equal(extra.ok, false);
     assert.ok(extra.missingFromProgram.includes("extra/baru.ts"));
+    write(root, "infra/ephemeral-staging/tool.mjs", "export const tool = 1;\n");
+    const template = await verifyStaticCoverage(root);
+    assert.equal(
+      template.errors.some((error) => error.includes("infra/ephemeral-staging/tool.mjs")),
+      false,
+    );
+    write(root, "extra/terlarang.mjs", "export const terlarang = 1;\n");
+    const forbidden = await verifyStaticCoverage(root);
+    assert.ok(forbidden.errors.some((error) => error.includes("extra/terlarang.mjs")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
