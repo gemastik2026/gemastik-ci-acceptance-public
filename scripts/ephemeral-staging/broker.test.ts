@@ -1408,4 +1408,5 @@ void test("Kunci host dilanjutkan tanpa jeda oleh owner yang sama dan tetap meno
         }),
       /dipegang/,
     );
+    return Promise.resolve();
   }));
