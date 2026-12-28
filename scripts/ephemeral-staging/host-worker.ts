@@ -33,7 +33,7 @@ import type { StagingEvidenceExpectation } from "./broker-evidence.ts";
 import { loadBrokerConfig, resolveBrokerSigningKey } from "./broker-config.ts";
 import type { BrokerConfig } from "./broker-config.ts";
 import { BrokerError } from "./broker-request.ts";
-import { BrokerStateStore, brokerOwner, releaseBrokerHostLock } from "./broker-state.ts";
+import { BrokerStateStore, brokerOwner } from "./broker-state.ts";
 import type { BrokerRunState } from "./broker-state.ts";
 import {
   createDockerRuntimeBackend,
@@ -251,7 +251,6 @@ export interface HostWorkerDependencies {
   runTrustedStagingSuite?:
     ((options: TrustedStagingSuiteOptions) => SupervisedJobOutcome) | undefined;
   prepareRuntimeEnvironment?: ((prepared: StartedRun) => void) | undefined;
-  releaseBrokerHostLock?: ((stateRoot: string, runKey: string) => void) | undefined;
   runtimeBackend?: RuntimeBackend | undefined;
   commandRunner?: typeof defaultCommandRunner | undefined;
   gpuProbe?: (() => string) | undefined;
@@ -1043,7 +1042,6 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       env: options.env,
     });
 
-    (deps.releaseBrokerHostLock ?? releaseBrokerHostLock)(config.stateRoot, runKey);
     const createPrepared = deps.createPreparedRun ?? createPreparedRun;
     const prepared = createPrepared({
       stateRoot: config.stateRoot,

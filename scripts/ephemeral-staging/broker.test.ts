@@ -1375,3 +1375,37 @@ void test("CLI broker membaca satu permintaan dan gagal tertutup tanpa konfigura
     assert.equal(out.join("").includes("encoded-jit-config"), false);
   });
 });
+
+void test("Kunci host dilanjutkan tanpa jeda oleh owner yang sama dan tetap menolak owner lain", () =>
+  withTempAsync("broker-host-lock-", (root) => {
+    const current = { value: new Date("2026-01-01T00:00:00Z") };
+    const first = acquireHostLock({
+      stateRoot: root,
+      runKey: "1001-1",
+      owner: "broker:1001-1",
+      ttlMs: 60_000,
+      now: () => current.value,
+    });
+    current.value = new Date(current.value.getTime() + 1_000);
+    const resumed = acquireHostLock({
+      stateRoot: root,
+      runKey: "1001-1",
+      owner: "broker:1001-1",
+      ttlMs: 60_000,
+      now: () => current.value,
+    });
+    assert.equal(resumed.lockFile, first.lockFile);
+    assert.equal(resumed.expiresAt, current.value.getTime() + 60_000);
+    assert.equal(existsSync(runLockFile(root)), true);
+    assert.throws(
+      () =>
+        acquireHostLock({
+          stateRoot: root,
+          runKey: "1002-1",
+          owner: "broker:1002-1",
+          ttlMs: 60_000,
+          now: () => current.value,
+        }),
+      /dipegang/,
+    );
+  }));
