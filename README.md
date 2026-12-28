@@ -110,22 +110,66 @@ Sediakan reviewer berwenang selain pemilik CODEOWNERS agar PR milik CODEOWNER
 tetap dapat ditinjau. Perlindungan tag persetujuan serta larangan penghapusan dan
 force push dipertahankan.
 
-`full-validation.yml` hanya dipicu melalui `workflow_dispatch` pada ref `main`
-dengan input `candidate_sha`, `expected_main_sha`, dan `correlation_id`; tidak ada
-pemicu push atau jadwal pada `main`. Workflow ini menjalankan seluruh pemeriksaan
-sebelum provisioning di GitHub-hosted, termasuk security/CodeQL, kebijakan,
-generated UI, dokumentasi, kontrak, lint, format, typecheck, cakupan statis, Knip,
-audit dependensi, unit, integrasi, validasi Compose, dan AI Plane non-live. Build
-image standar, AI database, AI berat, inspeksi, Trivy image, serta integrasi
-database dijalankan di job privat pada server setelahnya.
+Seluruh workflow berada di `.github/workflows/` pada repository yang sama.
+`nightly.yml` adalah satu-satunya pemanggil berjadwal dan manual; alur
+`full-validation.yml`, `ephemeral-staging.yml`, lalu `promote.yml` dirangkai
+dengan `needs` melalui `workflow_call` serta input snake_case. Full validation
+memakai kode kandidat `S` hanya pada job pemeriksaan dan menjalankan kode
+tepercaya dari `M` untuk validasi konteks, kebijakan, dan agregasi hasil.
+Tidak ada dispatch silang repo, dua run, atau `secrets: inherit`.
 
-Workflow privat berada di repositori privat uji.
-Lingkungan GitHub `staging-supervisor` baru boleh mengaktifkan
-`STAGING_ISOLATION_VERIFIED` setelah uji penerimaan runner dan GPU lulus.
-Perintah `node infra/ephemeral-staging/scripts/public-rulesets.mjs` menerima
+Modul pengendali dan pengujian tetap berada di
+[infra/ephemeral-staging](infra/ephemeral-staging). Lingkungan GitHub
+`staging-supervisor` baru boleh mengaktifkan `STAGING_ISOLATION_VERIFIED`
+setelah uji penerimaan runner dan GPU lulus. Perintah
+`node infra/ephemeral-staging/scripts/public-rulesets.ts` menerima
 `--promotion-app-id`, `--publisher-app-id`, dan `--actions-app-id` untuk
 menghasilkan konfigurasi ruleset publik. Pasang proteksi branch secara
-terkoordinasi setelah validasi pada pasangan repositori uji.
+terkoordinasi setelah validasi pada repositori uji satu repo.
+
+Broker supervisor lokal berada di
+[scripts/ephemeral-staging](scripts/ephemeral-staging). Empat perintah tetap
+pada workflow dijalankan sebagai `node scripts/ephemeral-staging/broker-cli.ts`
+dengan nama perintah `staging-broker`, `jit-launcher`, `staging-evidence`, atau
+`staging-finalizer`; wrapper di `/opt/gemastik-ephemeral/bin/` harus memanggil
+perintah tersebut dengan `GEMASTIK_BROKER_CONFIG` menunjuk konfigurasi mode
+`0600`. Contoh konfigurasi ada di
+`scripts/ephemeral-staging/broker-config.example.json`. Konfigurasi mengikat
+tepat satu repository target (`repository` dan `repositoryId`), path absolut
+`stateRoot`, `workRoot`, `controllerRoot`, `adapterModule`, perangkat GPU
+eksplisit, `workflowPath`, serta satu sumber kunci penandatangan
+(`signingKeyEnv` atau `signingKeyFile`). Broker menolak permintaan yang
+melenceng dari kontrak JSON, identitas target, lease atau kunci host yang
+kedaluwarsa, dan host yang dikarantina. Bukti staging dan cleanup ditandatangani
+HMAC-SHA256 dengan kunci yang sama dengan `SUPERVISOR_SIGNING_KEY`.
+
+`adapterModule` wajib mengekspor `createBrokerAdapter({ config, env })` yang
+mengembalikan `{ launcher, supervisor }`. Adapter launcher harus menyediakan VM
+penerima JIT sekali pakai tanpa GPU, mount host, cache, socket Docker, kredensial
+App, atau LAN produksi; kirim konfigurasi JIT satu kali melalui kanal tetap
+dengan `shell: false`, lalu musnahkan VM dengan aman. Adapter supervisor harus
+menjalankan preflight kapasitas/karantina/GPU, mendaftarkan pekerja latar
+terpisah yang memverifikasi penugasan job lewat API GitHub baca-saja sebelum
+mengalokasikan GPU, menjalankan suite tepercaya dari `controllerRoot` tanpa
+mengeksekusi shell kandidat, menyediakan bukti staging bertanda tangan, dan
+membersihkan seluruh resource run secara idempoten sambil memeriksa path
+terlindungi. Tanpa adapter host tersebut broker gagal tertutup; verifikasi
+penugasan runner dari GitHub-hosted dan E2E GPU penuh belum dibuktikan
+end-to-end. Uji broker dijalankan dengan
+`node --test scripts/ephemeral-staging/broker.test.ts`.
+
+Host staging di `ai-server` menjalankan kontroler tepercaya dari commit `M` di
+`/opt/gemastik-ephemeral/controller` (termasuk salinan `scripts/staging-suite.ts`,
+`scripts/lib/`, dan `config/required-staging-checks.json` dari
+`infra/ephemeral-staging/`), konfigurasi broker root-only di
+`/etc/gemastik-ephemeral/broker.json` dan `broker.env`, kredensial verifier
+host-only di `/etc/gemastik-ephemeral/verifier-app.json` dan `verifier-app.pem`,
+serta wrapper empat fixed command dan `ssh-dispatch` di
+`/opt/gemastik-ephemeral/bin/`. Supervisor SSH memakai akun `gemastik-sv`
+dengan forced command, sedangkan runtime GPU memakai Docker rootless terpisah
+pada socket Unix `gemastik-rt`. Relay egress dan hasil dipasang dari
+`infra/ephemeral-staging/relays/` ke `/opt/gemastik-ephemeral/relays/` dan
+`/etc/systemd/system/`.
 
 ## Arsitektur
 

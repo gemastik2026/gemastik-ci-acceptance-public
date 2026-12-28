@@ -31,6 +31,7 @@ import {
 } from "./util.ts";
 import { defaultDiskSpaceProbe, ensureCacheCapacity, publishBuildCache } from "./cache.ts";
 import type { EnsureCacheCapacityOptions, BuildCheckResult } from "./cache.ts";
+import { assignmentEvidenceFile, verifyRunnerAssignmentEvidenceFile } from "./assignment.ts";
 
 export const DEFAULT_RUN_TTL_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_HOST_LOCK_TTL_MS = 30 * 60 * 1000;
@@ -156,6 +157,7 @@ export type ResourceKind =
   | "bucket"
   | "index"
   | "jitRunner"
+  | "vm"
   | "cachePath"
   | "quarantinePath"
   | "bindMount"
@@ -283,6 +285,27 @@ export function acquireHostLock(options: AcquireHostLockOptions): HostLockHandle
       const expiresAt = existing ? Date.parse(existing.expiresAt) : Number.NaN;
       const expired = Number.isNaN(expiresAt) || expiresAt <= now().getTime();
       if (!expired) {
+        if (existing && existing.owner === owner && existing.runKey === options.runKey) {
+          const renewedExpiresAt = now().getTime() + ttlMs;
+          atomicWriteJson(
+            lockFile,
+            {
+              schemaVersion: 1,
+              runKey: options.runKey,
+              owner,
+              pid: process.pid,
+              acquiredAt: existing.acquiredAt || now().toISOString(),
+              expiresAt: new Date(renewedExpiresAt).toISOString(),
+            },
+            0o600,
+          );
+          return {
+            lockFile,
+            runKey: options.runKey,
+            owner,
+            expiresAt: renewedExpiresAt,
+          };
+        }
         throw new RuntimeError(
           `Kunci host sedang dipegang oleh ${existing?.owner || "proses lain"} untuk ${existing?.runKey || "run lain"}`,
         );
@@ -906,6 +929,75 @@ export interface StagingOverrides {
   overrideFiles: Record<string, string>;
 }
 
+export interface StagingComposeComponentPlan {
+  component: ComposeOverrideDocument["component"];
+  baseFile: string;
+  overrideFile: string;
+  projectName: string;
+  projectSuffix: string;
+  services: string[];
+}
+
+export interface StagingComposePlan {
+  schemaVersion: 1;
+  repoRoot: string;
+  envFile: string;
+  components: StagingComposeComponentPlan[];
+}
+
+export function stagingComposePlanFile(paths: RunPaths): string {
+  return safeJoin(paths.configDir, "compose-plan.json");
+}
+
+function collectComposeServiceNames(absoluteFile: string, seen = new Set<string>()): string[] {
+  const resolved = path.resolve(absoluteFile);
+  if (seen.has(resolved) || !existsSync(resolved)) return [];
+  seen.add(resolved);
+  const parsed: unknown = parseYaml(readFileSync(resolved, "utf8"));
+  if (!isRecord(parsed)) return [];
+  const serviceNames = new Set<string>(
+    isRecord(parsed["services"]) ? Object.keys(parsed["services"]) : [],
+  );
+  const includes = isUnknownArray(parsed["include"]) ? parsed["include"] : [];
+  for (const include of includes) {
+    const entry =
+      typeof include === "string"
+        ? include
+        : isRecord(include) && typeof include["path"] === "string"
+          ? include["path"]
+          : "";
+    if (!entry) continue;
+    const included = path.resolve(path.dirname(resolved), entry);
+    for (const name of collectComposeServiceNames(included, seen)) serviceNames.add(name);
+  }
+  return [...serviceNames].sort();
+}
+
+function validateServiceImageOverride(service: string, image: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(service)) {
+    throw new RuntimeError(`Nama layanan Compose tidak valid untuk image map: ${service}`);
+  }
+  if (
+    typeof image !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(image) ||
+    image.includes("..")
+  ) {
+    throw new RuntimeError(`Referensi image Compose tidak valid untuk ${service}: ${image}`);
+  }
+  return image;
+}
+
+export function resolveComposeServiceImages(
+  serviceImages: Record<string, string> | undefined,
+): Record<string, string> {
+  if (!serviceImages) return {};
+  const result: Record<string, string> = {};
+  for (const [service, image] of Object.entries(serviceImages)) {
+    result[service] = validateServiceImageOverride(service, image);
+  }
+  return result;
+}
+
 const STAGING_COMPOSE_COMPONENTS: Array<{
   component: ComposeOverrideDocument["component"];
   baseFile: string;
@@ -931,10 +1023,17 @@ export function generateStagingOverrides(options: {
   paths: RunPaths;
   identity: NormalizedRunIdentity;
   environment: StagingEnvironment;
+  serviceImages?: Record<string, string> | undefined;
+  imageMap?: Record<string, string> | undefined;
 }): StagingOverrides {
   const prefix = options.identity.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const serviceImages = resolveComposeServiceImages({
+    ...(options.imageMap ?? {}),
+    ...(options.serviceImages ?? {}),
+  });
   const files: ComposeOverrideDocument[] = [];
   const overrideFiles: Record<string, string> = {};
+  const components: StagingComposeComponentPlan[] = [];
   for (const definition of STAGING_COMPOSE_COMPONENTS) {
     const baseAbsolute =
       definition.baseFile && existsSync(safeJoin(options.repoRoot, definition.baseFile))
@@ -945,6 +1044,12 @@ export function generateStagingOverrides(options: {
     const overrideFile = path.join(options.paths.configDir, `override-${definition.component}.yml`);
     const lines: string[] = [`name: ${yamlKey(projectName)}`];
     const serviceLines: string[] = [];
+    const effectiveServices =
+      definition.component === "ollama"
+        ? ["ollama"]
+        : baseAbsolute
+          ? collectComposeServiceNames(baseAbsolute)
+          : [];
     if (definition.component === "ollama") {
       serviceLines.push(
         `  ollama:`,
@@ -963,16 +1068,21 @@ export function generateStagingOverrides(options: {
         `      gemastik.ephemeral.run: ${options.identity.runKey}`,
       );
     } else if (baseAbsolute) {
-      const parsed: unknown = parseYaml(readFileSync(baseAbsolute, "utf8"));
-      const base = isRecord(parsed) ? parsed : {};
-      const services = isRecord(base["services"]) ? base["services"] : {};
-      for (const serviceName of Object.keys(services).sort()) {
+      for (const serviceName of effectiveServices) {
         serviceLines.push(
           `  ${yamlKey(serviceName)}:`,
           `    restart: "no"`,
           `    labels:`,
           `      gemastik.ephemeral.run: ${options.identity.runKey}`,
         );
+        const image = serviceImages[serviceName];
+        if (image) {
+          serviceLines.push(
+            `    image: ${JSON.stringify(image)}`,
+            `    pull_policy: never`,
+            `    build: !reset null`,
+          );
+        }
       }
     }
     if (serviceLines.length > 0) {
@@ -1031,7 +1141,22 @@ export function generateStagingOverrides(options: {
       projectName,
     });
     overrideFiles[definition.component] = overrideFile;
+    components.push({
+      component: definition.component,
+      baseFile: definition.baseFile,
+      overrideFile,
+      projectName,
+      projectSuffix: definition.projectSuffix,
+      services: effectiveServices,
+    });
   }
+  const plan: StagingComposePlan = {
+    schemaVersion: 1,
+    repoRoot: path.resolve(options.repoRoot),
+    envFile: options.environment.envFile,
+    components,
+  };
+  atomicWriteJson(stagingComposePlanFile(options.paths), plan, 0o600);
   return { files, overrideFiles };
 }
 
@@ -1497,6 +1622,7 @@ export interface CleanupAdapter {
   removeNetwork?(name: string): boolean;
   removeVolume?(name: string): boolean;
   removeJitRunner?(name: string): boolean;
+  removeVm?(name: string): boolean;
   killProcess?(pid: number, runKey: string): boolean;
   removeTempAccount?(name: string): boolean;
   resourceExists?(kind: ResourceKind, id: string, metadata?: Record<string, unknown>): boolean;
@@ -1511,6 +1637,7 @@ export const noopCleanupAdapter: CleanupAdapter = {
   removeNetwork: () => false,
   removeVolume: () => false,
   removeJitRunner: () => false,
+  removeVm: () => false,
   killProcess: () => false,
   removeTempAccount: () => false,
   resourceExists: () => false,
@@ -1542,9 +1669,28 @@ function canRemovePath(candidate: string, inventory: RunInventory): boolean {
   return true;
 }
 
-function removeOwnedPath(candidate: string, inventory: RunInventory): boolean {
+function conflictsWithProtectedPath(candidate: string, protectedPaths: string[]): boolean {
+  const resolved = path.resolve(candidate);
+  return protectedPaths.some((protectedPath) => {
+    const protectedResolved = path.resolve(protectedPath);
+    return (
+      resolved === protectedResolved ||
+      pathInside(protectedResolved, resolved) ||
+      pathInside(resolved, protectedResolved)
+    );
+  });
+}
+
+function removeOwnedPath(
+  candidate: string,
+  inventory: RunInventory,
+  protectedPaths: string[],
+): boolean {
   if (!canRemovePath(candidate, inventory)) {
     throw new RuntimeIsolationError(`Cleanup menolak path di luar ruang run: ${candidate}`);
+  }
+  if (conflictsWithProtectedPath(candidate, protectedPaths)) {
+    throw new RuntimeIsolationError(`Cleanup menolak menghapus path terlindungi: ${candidate}`);
   }
   if (!existsSync(candidate)) return false;
   const stat = lstatSync(candidate);
@@ -1560,6 +1706,7 @@ function removeResource(
   resource: RunResource,
   inventory: RunInventory,
   adapter: CleanupAdapter,
+  protectedPaths: string[],
 ): boolean {
   switch (resource.kind) {
     case "directory":
@@ -1567,7 +1714,7 @@ function removeResource(
     case "quarantinePath":
     case "bindMount":
     case "file":
-      return removeOwnedPath(resource.id, inventory);
+      return removeOwnedPath(resource.id, inventory, protectedPaths);
     case "composeProject":
       return adapter.removeComposeProject?.(resource.id, resource.metadata) ?? false;
     case "container":
@@ -1582,6 +1729,8 @@ function removeResource(
       return adapter.removeVolume?.(resource.id) ?? false;
     case "jitRunner":
       return adapter.removeJitRunner?.(resource.id) ?? false;
+    case "vm":
+      return adapter.removeVm?.(resource.id) ?? false;
     case "tempAccount":
       return adapter.removeTempAccount?.(resource.id) ?? false;
     case "process":
@@ -1613,6 +1762,7 @@ export function cleanupInventoryResources(options: CleanupRunOptions): CleanupRe
     "network",
     "volume",
     "jitRunner",
+    "vm",
     "tempAccount",
   ]);
   const ordered = [...resources].sort((left, right) => {
@@ -1626,7 +1776,7 @@ export function cleanupInventoryResources(options: CleanupRunOptions): CleanupRe
   });
   for (const resource of ordered) {
     try {
-      if (removeResource(resource, inventory, adapter)) {
+      if (removeResource(resource, inventory, adapter, protectedPaths)) {
         removed.push(`${resource.kind}:${resource.id}`);
       }
     } catch (error) {
@@ -1671,15 +1821,24 @@ export function cleanupInventoryResources(options: CleanupRunOptions): CleanupRe
     }
   }
   if (existsSync(inventory.paths.runRoot)) {
-    try {
-      rmSync(inventory.paths.runRoot, { recursive: true, force: true });
-    } catch (error) {
-      residue.push(
-        `runRoot:${inventory.paths.runRoot}: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    if (conflictsWithProtectedPath(inventory.paths.runRoot, protectedPaths)) {
+      residue.push(`runRoot-terlindungi:${inventory.paths.runRoot}`);
+    } else {
+      try {
+        rmSync(inventory.paths.runRoot, { recursive: true, force: true });
+      } catch (error) {
+        residue.push(
+          `runRoot:${inventory.paths.runRoot}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
-  if (existsSync(inventory.paths.runRoot)) residue.push(`runRoot:${inventory.paths.runRoot}`);
+  if (
+    existsSync(inventory.paths.runRoot) &&
+    !conflictsWithProtectedPath(inventory.paths.runRoot, protectedPaths)
+  ) {
+    residue.push(`runRoot:${inventory.paths.runRoot}`);
+  }
   const protectedIntact = protectedPaths.every(
     (item, index) => !protectedBefore[index] || existsSync(item),
   );
@@ -1963,6 +2122,8 @@ export interface VerifyPromotionGateOptions {
   sha: string;
   signingKey: string;
   checks: BuildCheckResult[];
+  mainSha?: string | undefined;
+  requireAssignment?: boolean | undefined;
   now?: (() => Date) | undefined;
 }
 
@@ -2000,6 +2161,23 @@ export function verifyPromotionGate(options: VerifyPromotionGateOptions): {
     },
   });
   if (!cleanup.ok) errors.push(...cleanup.errors);
+  if (
+    options.requireAssignment === true ||
+    existsSync(assignmentEvidenceFile(options.stateRoot, identity.runKey))
+  ) {
+    const assignment = verifyRunnerAssignmentEvidenceFile({
+      stateRoot: options.stateRoot,
+      runKey: identity.runKey,
+      signingKey: options.signingKey,
+      expected: {
+        runId: options.runId,
+        runAttempt: options.runAttempt,
+        candidateSha: options.sha,
+        ...(options.mainSha ? { mainSha: options.mainSha } : {}),
+      },
+    });
+    if (!assignment.ok) errors.push(...assignment.errors);
+  }
   if (cleanup.evidence && cleanup.evidence.cleanupAttempt > 1) {
     errors.push("Bukti cleanup berasal dari percobaan ulang setelah kegagalan");
   }
@@ -2166,7 +2344,13 @@ export const preparationOnlyBackend: RuntimeBackend = {
   },
 };
 
-export function createDockerRuntimeBackend(): RuntimeBackend {
+export interface DockerRuntimeBackendOptions {
+  deferComposeStart?: boolean | undefined;
+}
+
+export function createDockerRuntimeBackend(
+  options: DockerRuntimeBackendOptions = {},
+): RuntimeBackend {
   return {
     validate(context, composeConfig) {
       return validateComposeConfig(composeConfig, {
@@ -2183,6 +2367,16 @@ export function createDockerRuntimeBackend(): RuntimeBackend {
         context.repoRoot,
       ].filter(Boolean);
       for (const composeFile of context.overrides.files) {
+        const files = composeFile.baseFile
+          ? [composeFile.baseFile, composeFile.overrideFile]
+          : [composeFile.overrideFile];
+        context.registerResource("composeProject", composeFile.projectName, {
+          component: composeFile.component,
+          files,
+          envFile: context.environment.envFile,
+          cwd: context.repoRoot,
+        });
+        if (options.deferComposeStart) continue;
         const parts = composeCommandParts(
           composeFile,
           ["config", "--format", "json"],
@@ -2201,18 +2395,9 @@ export function createDockerRuntimeBackend(): RuntimeBackend {
         if (!validation.ok) {
           throw new RuntimeIsolationError(validation.errors.join("; "));
         }
-        const files = composeFile.baseFile
-          ? [composeFile.baseFile, composeFile.overrideFile]
-          : [composeFile.overrideFile];
-        context.registerResource("composeProject", composeFile.projectName, {
-          component: composeFile.component,
-          files,
-          envFile: context.environment.envFile,
-          cwd: context.repoRoot,
-        });
         const upParts = composeCommandParts(
           composeFile,
-          ["up", "-d", "--wait", "--wait-timeout", "600", "--remove-orphans"],
+          ["up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "--remove-orphans"],
           context.environment.envFile,
         );
         runChecked(context.runner, upParts.command, upParts.args, {
@@ -2271,10 +2456,11 @@ export interface StartedRun {
   cacheCapacity?: unknown;
 }
 
-export function startRun(options: StartRunOptions): StartedRun {
+export function createPreparedRun(options: StartRunOptions): StartedRun {
   const now = options.now ?? (() => new Date());
   const identity = validateRunIdentity(options.runId, options.runAttempt);
   const sha = validateGitSha(options.sha, "SHA kandidat");
+  if (options.baseSha) validateGitSha(options.baseSha, "SHA dasar");
   const quarantine = getHostQuarantine(options.stateRoot);
   if (quarantine) {
     throw new RuntimeError(
@@ -2292,20 +2478,6 @@ export function startRun(options: StartRunOptions): StartedRun {
     });
     if (!capacity.ok) {
       throw new RuntimeError(capacity.reason ?? "Kapasitas cache tidak mencukupi");
-    }
-  }
-  if (options.gpu) {
-    const gpu = waitForGpuAvailability({
-      requiredDeviceIds: options.gpu.requiredDeviceIds,
-      minFreeMemoryMiB: options.gpu.minFreeMemoryMiB,
-      waitTimeoutMs: options.gpu.waitTimeoutMs,
-      pollIntervalMs: options.gpu.pollIntervalMs,
-      probe: options.gpu.probe,
-      sleep: options.gpu.sleep,
-      now: () => now().getTime(),
-    });
-    if (!gpu.ok) {
-      throw new RuntimeError(gpu.reason ?? "GPU tidak tersedia");
     }
   }
   const hostLock = acquireHostLock({
@@ -2346,26 +2518,83 @@ export function startRun(options: StartRunOptions): StartedRun {
       identity,
       environment,
     });
-    const inventory = setInventoryStatus(created.inventoryFile, "provisioning", now);
-    const runner = options.runner ?? defaultCommandRunner;
-    const backend = options.backend ?? preparationOnlyBackend;
-    const context: ProvisionContext = {
+    const preparedInventory = setInventoryStatus(created.inventoryFile, "prepared", now);
+    return {
       identity,
-      inventory,
-      inventoryFile: created.inventoryFile,
       paths: created.paths,
+      inventory: preparedInventory,
+      inventoryFile: created.inventoryFile,
       environment,
       overrides,
+      hostLock,
+    };
+  } catch (error) {
+    if (createdInventoryFile && existsSync(createdInventoryFile)) {
+      try {
+        setInventoryStatus(createdInventoryFile, "failed", now);
+      } catch {}
+    }
+    releaseHostLock(hostLock);
+    throw error;
+  }
+}
+
+export interface ProvisionPreparedRunOptions {
+  stateRoot: string;
+  backend: RuntimeBackend;
+  runner?: CommandRunner | undefined;
+  gpu?: StartRunOptions["gpu"];
+  verifyGpuAfterStart?: StartRunOptions["verifyGpuAfterStart"];
+  repoRoot?: string | undefined;
+  now?: (() => Date) | undefined;
+  releaseHostLockOnError?: boolean | undefined;
+}
+
+export function provisionPreparedRun(
+  started: StartedRun,
+  options: ProvisionPreparedRunOptions,
+): StartedRun {
+  const now = options.now ?? (() => new Date());
+  const runner = options.runner ?? defaultCommandRunner;
+  const repoRoot = path.resolve(options.repoRoot ?? process.cwd());
+  const quarantine = getHostQuarantine(options.stateRoot);
+  if (quarantine) {
+    if (options.releaseHostLockOnError !== false) releaseHostLock(started.hostLock);
+    throw new RuntimeError(
+      `Host dikarantina sejak ${quarantine.quarantinedAt}: ${quarantine.reason}. Bersihkan residu sebelum provisioning baru.`,
+    );
+  }
+  try {
+    if (options.gpu) {
+      const preflight = waitForGpuAvailability({
+        requiredDeviceIds: options.gpu.requiredDeviceIds,
+        minFreeMemoryMiB: options.gpu.minFreeMemoryMiB,
+        waitTimeoutMs: options.gpu.waitTimeoutMs,
+        pollIntervalMs: options.gpu.pollIntervalMs,
+        probe: options.gpu.probe,
+        sleep: options.gpu.sleep,
+        now: () => now().getTime(),
+      });
+      if (!preflight.ok) throw new RuntimeError(preflight.reason ?? "GPU tidak tersedia");
+    }
+    const inventory = setInventoryStatus(started.inventoryFile, "provisioning", now);
+    const context: ProvisionContext = {
+      identity: started.identity,
+      inventory,
+      inventoryFile: started.inventoryFile,
+      paths: started.paths,
+      environment: started.environment,
+      overrides: started.overrides,
       repoRoot,
       runner,
       registerResource: (kind, id, metadata) =>
         registerResource(
-          created.inventoryFile,
+          started.inventoryFile,
           { kind, id, ...(metadata ? { metadata } : {}) },
           now,
         ),
     };
-    backend.provision(context);
+    options.backend.provision(context);
     let gpuSelected: GpuInfo[] | undefined;
     if (options.gpu) {
       const gpu = waitForGpuAvailability({
@@ -2387,26 +2616,54 @@ export function startRun(options: StartRunOptions): StartedRun {
         }
       }
     }
-    const ready = setInventoryStatus(created.inventoryFile, "ready", now);
+    const ready = setInventoryStatus(started.inventoryFile, "ready", now);
     return {
-      identity,
-      paths: created.paths,
+      ...started,
       inventory: ready,
-      inventoryFile: created.inventoryFile,
-      environment,
-      overrides,
-      hostLock,
       ...(gpuSelected ? { gpu: gpuSelected } : {}),
     };
   } catch (error) {
-    if (createdInventoryFile && existsSync(createdInventoryFile)) {
-      try {
-        setInventoryStatus(createdInventoryFile, "failed", now);
-      } catch {}
-    }
-    releaseHostLock(hostLock);
+    try {
+      setInventoryStatus(started.inventoryFile, "failed", now);
+    } catch {}
+    if (options.releaseHostLockOnError !== false) releaseHostLock(started.hostLock);
     throw error;
   }
+}
+
+export function cancelRunLease(options: {
+  stateRoot: string;
+  runKey: string;
+  now?: (() => Date) | undefined;
+}): RunInventory {
+  const now = options.now ?? (() => new Date());
+  const inventoryFile = safeJoin(options.stateRoot, "runs", options.runKey, "inventory.json");
+  return updateInventory(
+    inventoryFile,
+    (inventory) => ({
+      ...inventory,
+      lease: {
+        ...inventory.lease,
+        heartbeatAt: now().toISOString(),
+        expiresAt: now().toISOString(),
+      },
+    }),
+    now,
+  );
+}
+
+export function startRun(options: StartRunOptions): StartedRun {
+  const prepared = createPreparedRun(options);
+  const now = options.now ?? (() => new Date());
+  return provisionPreparedRun(prepared, {
+    stateRoot: options.stateRoot,
+    backend: options.backend ?? preparationOnlyBackend,
+    runner: options.runner ?? defaultCommandRunner,
+    ...(options.gpu ? { gpu: options.gpu } : {}),
+    ...(options.verifyGpuAfterStart ? { verifyGpuAfterStart: options.verifyGpuAfterStart } : {}),
+    repoRoot: options.repoRoot ?? process.cwd(),
+    now,
+  });
 }
 
 export interface FinishRunOptions extends FinalizeRunOptions {
@@ -2476,6 +2733,10 @@ export function finishRun(options: FinishRunOptions): {
 export interface DockerCleanupAdapterOptions {
   runner?: CommandRunner | undefined;
   protectedPaths?: string[] | undefined;
+  removeVm?: ((name: string) => boolean) | undefined;
+  removeJitRunner?: ((id: string) => boolean) | undefined;
+  resourceExists?:
+    ((kind: ResourceKind, id: string, metadata?: Record<string, unknown>) => boolean) | undefined;
 }
 
 export function createDockerCleanupAdapter(
@@ -2509,7 +2770,8 @@ export function createDockerCleanupAdapter(
     removeImage: (reference) => run(["image", "rm", "-f", reference]),
     removeNetwork: (name) => run(["network", "rm", name]),
     removeVolume: (name) => run(["volume", "rm", "-f", name]),
-    removeJitRunner: () => false,
+    removeJitRunner: options.removeJitRunner ?? (() => false),
+    removeVm: options.removeVm ?? (() => false),
     killProcess: (pid, runKey) => {
       if (process.platform === "linux") {
         try {
@@ -2523,7 +2785,11 @@ export function createDockerCleanupAdapter(
       }
       return false;
     },
-    resourceExists: (kind, id) => {
+    resourceExists: (kind, id, metadata) => {
+      if (kind === "vm" || kind === "jitRunner") {
+        const custom = options.resourceExists?.(kind, id, metadata);
+        if (custom !== undefined) return custom;
+      }
       if (kind === "composeProject") {
         const containers = runner.run(
           "docker",

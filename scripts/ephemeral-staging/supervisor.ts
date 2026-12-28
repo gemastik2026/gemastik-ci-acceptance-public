@@ -18,8 +18,11 @@ import type {
 } from "./cache.ts";
 import {
   RuntimeError,
+  RuntimeIsolationError,
+  cancelRunLease,
   createDockerCleanupAdapter,
   createDockerRuntimeBackend,
+  createPreparedRun,
   defaultCommandRunner,
   finalizeRun,
   finishRun,
@@ -27,8 +30,11 @@ import {
   loadRunInventory,
   makeSigningKey,
   preparationOnlyBackend,
+  provisionPreparedRun,
+  registerResource,
   runWatchdog,
   startRun,
+  validateGitSha,
   validateRunIdentity,
   verifyCleanupEvidenceFile,
   verifyPromotionGate,
@@ -45,6 +51,32 @@ import type {
   StartedRun,
   WatchdogReport,
 } from "./runtime.ts";
+import {
+  expectationFromProvisioning,
+  fetchRunnerAssignment,
+  validateAssignmentExpectation,
+  writeRunnerAssignmentEvidence,
+  writeRunnerProvisioningRecord,
+} from "./assignment.ts";
+import type {
+  AssignmentExpectation,
+  RunnerAssignmentResult,
+  RunnerProvisioningPayload,
+  VerifiedRunnerAssignment,
+} from "./assignment.ts";
+import {
+  createIsolationProof,
+  createJitReceiverVm,
+  validateIsolationPair,
+  validateJitIsolationProof,
+  verifyObservedReceiverVm,
+} from "./isolation.ts";
+import type {
+  GpuRuntimeSpec,
+  JitReceiverVmSpec,
+  ReceiverVmHandle,
+  RunnerVmController,
+} from "./isolation.ts";
 import {
   atomicWriteFile,
   canonicalJson,
@@ -345,6 +377,556 @@ export function runSupervisedJob(options: RunSupervisedJobOptions): SupervisedJo
   };
 }
 
+export interface WaitForRunnerAssignmentOptions {
+  expected: AssignmentExpectation;
+  provisioning: RunnerProvisioningPayload;
+  token: string;
+  apiUrl?: string | undefined;
+  fetchImpl?: typeof fetch | undefined;
+  timeoutMs?: number | undefined;
+  pollIntervalMs?: number | undefined;
+  requestTimeoutMs?: number | undefined;
+  sleep?: ((milliseconds: number) => Promise<void>) | undefined;
+  now?: (() => number) | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export async function waitForRunnerAssignment(
+  options: WaitForRunnerAssignmentOptions,
+): Promise<RunnerAssignmentResult> {
+  const now = options.now ?? (() => Date.now());
+  const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
+  const pollIntervalMs = options.pollIntervalMs ?? 5_000;
+  const sleep =
+    options.sleep ??
+    ((milliseconds: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, milliseconds);
+      }));
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return {
+      ok: false,
+      classification: "error",
+      errors: ["Batas waktu verifikasi penugasan tidak valid"],
+    };
+  }
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+    return {
+      ok: false,
+      classification: "error",
+      errors: ["Interval polling penugasan tidak valid"],
+    };
+  }
+  const started = now();
+  let lastPendingErrors: string[] = [];
+  for (;;) {
+    if (options.signal?.aborted) {
+      return { ok: false, classification: "error", errors: ["Verifikasi penugasan dibatalkan"] };
+    }
+    const elapsed = now() - started;
+    const remaining = timeoutMs - elapsed;
+    if (remaining <= 0) {
+      return {
+        ok: false,
+        classification: "error",
+        errors: ["Batas waktu verifikasi penugasan runner terlampaui", ...lastPendingErrors],
+      };
+    }
+    const result = await fetchRunnerAssignment({
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      token: options.token,
+      ...(options.apiUrl ? { apiUrl: options.apiUrl } : {}),
+      repositoryFullName: options.expected.repositoryFullName,
+      runId: options.expected.runId,
+      runAttempt: options.expected.runAttempt,
+      expected: options.expected,
+      provisioning: options.provisioning,
+      requestTimeoutMs: Math.max(1, Math.min(options.requestTimeoutMs ?? 10_000, remaining)),
+      ...(options.signal ? { signal: options.signal } : {}),
+      now: () => new Date(now()),
+    });
+    if (result.ok) return result;
+    if (result.classification !== "pending") return result;
+    lastPendingErrors = result.errors;
+    const after = now() - started;
+    if (after >= timeoutMs) {
+      return {
+        ok: false,
+        classification: "error",
+        errors: ["Batas waktu verifikasi penugasan runner terlampaui", ...lastPendingErrors],
+      };
+    }
+    await sleep(Math.max(1, Math.min(pollIntervalMs, timeoutMs - after)));
+  }
+}
+
+function createIsolatedCleanupAdapter(options: {
+  base?: CleanupAdapter | undefined;
+  controller: RunnerVmController;
+  getHandle: () => ReceiverVmHandle | undefined;
+}): CleanupAdapter {
+  const failedVm = new Set<string>();
+  const failedJit = new Set<string>();
+  const base = options.base ?? {};
+  const adapter: CleanupAdapter = { ...base };
+  adapter.removeVm = (name) => {
+    const handle = options.getHandle();
+    if (handle && handle.vmName === name) {
+      const result = options.controller.destroyReceiverVm(handle);
+      if (!result.ok) failedVm.add(name);
+      return result.ok;
+    }
+    const removed = base.removeVm?.(name) ?? false;
+    if (!removed) failedVm.add(name);
+    return removed;
+  };
+  adapter.removeJitRunner = (id) => {
+    const runnerId = Number(id);
+    if (options.controller.removeJitRegistration && Number.isInteger(runnerId)) {
+      const result = options.controller.removeJitRegistration(runnerId);
+      if (!result.ok) failedJit.add(id);
+      return result.ok;
+    }
+    const removed = base.removeJitRunner?.(id) ?? false;
+    if (!removed) failedJit.add(id);
+    return removed;
+  };
+  adapter.resourceExists = (kind, id, metadata) => {
+    if (kind === "vm") return failedVm.has(id);
+    if (kind === "jitRunner") {
+      return failedJit.has(id) || (base.resourceExists?.(kind, id, metadata) ?? false);
+    }
+    return base.resourceExists?.(kind, id, metadata) ?? false;
+  };
+  adapter.listRunResources = (runKey) => base.listRunResources?.(runKey) ?? [];
+  return adapter;
+}
+
+export interface IsolatedRunnerJobOptions extends SupervisorHostConfig, StartRunOptions {
+  receiverVm: JitReceiverVmSpec;
+  gpuRuntime: GpuRuntimeSpec;
+  controller: RunnerVmController;
+  encodedJitConfig: string;
+  expectedJobName: string;
+  workflowPath: string;
+  workflowName?: string | undefined;
+  event: string;
+  ref?: string | undefined;
+  repositoryId: number;
+  repositoryFullName: string;
+  correlationId?: string | undefined;
+  runnerId: number;
+  runnerName: string;
+  runnerLabel: string;
+  labels: string[];
+  assignment: {
+    token: string;
+    apiUrl?: string | undefined;
+    fetchImpl?: typeof fetch | undefined;
+    timeoutMs?: number | undefined;
+    pollIntervalMs?: number | undefined;
+    requestTimeoutMs?: number | undefined;
+    sleep?: ((milliseconds: number) => Promise<void>) | undefined;
+    now?: (() => number) | undefined;
+    signal?: AbortSignal | undefined;
+  };
+  protectedPaths?: string[] | undefined;
+  publishBuildCache?: boolean | undefined;
+  buildMetadataPath?: string | undefined;
+  expectedBuild?:
+    | {
+        targetId: string;
+        platform: string;
+        imageDigest: string;
+      }
+    | undefined;
+  suite: (started: StartedRun, assignment: VerifiedRunnerAssignment) => SupervisedJobOutcome;
+}
+
+export interface IsolatedRunnerJobResult extends SupervisedJobResult {
+  assignment?: VerifiedRunnerAssignment | undefined;
+  assignmentEvidenceFile?: string | undefined;
+  receiverVmDestroyed: boolean;
+  gpuRuntimeProvisioned: boolean;
+}
+
+function normalizeDeviceSet(devices: string[]): string[] {
+  return [...new Set(devices.map((device) => device.trim()).filter(Boolean))].sort();
+}
+
+export async function runIsolatedSupervisedJob(
+  options: IsolatedRunnerJobOptions,
+): Promise<IsolatedRunnerJobResult> {
+  const signingKey = requireSigningKey(options);
+  const now = options.now ?? (() => new Date());
+  const identity = validateRunIdentity(options.runId, options.runAttempt);
+  const candidateSha = validateGitSha(
+    typeof options.sha === "string" ? options.sha : "",
+    "SHA kandidat",
+  );
+  if (!options.baseSha)
+    throw new RuntimeError("SHA main (base-sha) wajib untuk verifikasi penugasan");
+  const mainSha = validateGitSha(options.baseSha, "SHA main");
+  const isolation = validateIsolationPair(options.receiverVm, options.gpuRuntime);
+  if (!isolation.ok) throw new RuntimeIsolationError(isolation.errors.join("; "));
+  if (
+    options.receiverVm.runKey !== identity.runKey ||
+    options.gpuRuntime.runKey !== identity.runKey
+  ) {
+    throw new RuntimeIsolationError("VM penerima JIT dan runtime GPU harus milik runKey ini");
+  }
+  if (options.receiverVm.runnerLabel !== options.runnerLabel) {
+    throw new RuntimeIsolationError(
+      "Label runner VM penerima tidak cocok dengan label yang didaftarkan",
+    );
+  }
+  if (!options.labels.includes(options.runnerLabel)) {
+    throw new RuntimeIsolationError("Daftar label runner tidak memuat label unik");
+  }
+  if (!options.gpu)
+    throw new RuntimeIsolationError("Pemilihan GPU eksplisit wajib untuk runtime GPU");
+  if (
+    normalizeDeviceSet(options.gpu.requiredDeviceIds).join(",") !==
+    normalizeDeviceSet(options.gpuRuntime.gpuDevices).join(",")
+  ) {
+    throw new RuntimeIsolationError("Pemetaan GPU runtime tidak cocok dengan spesifikasi GPU");
+  }
+  const expectation: AssignmentExpectation = {
+    repositoryId: options.repositoryId,
+    repositoryFullName: options.repositoryFullName,
+    workflowPath: options.workflowPath,
+    ...(options.workflowName ? { workflowName: options.workflowName } : {}),
+    event: options.event,
+    ref: options.ref ?? "refs/heads/main",
+    mainSha,
+    candidateSha,
+    runId: identity.runId,
+    runAttempt: identity.runAttempt,
+    jobName: options.expectedJobName,
+    runnerId: options.runnerId,
+    runnerName: options.runnerName,
+    runnerLabel: options.runnerLabel,
+    labels: [...options.labels],
+    ...(options.correlationId ? { correlationId: options.correlationId } : {}),
+  };
+  const expectationErrors = validateAssignmentExpectation(expectation);
+  if (expectationErrors.length > 0) throw new RuntimeError(expectationErrors.join("; "));
+
+  const prepared = createPreparedRun({
+    ...options,
+    sha: candidateSha,
+    baseSha: mainSha,
+    now,
+  });
+  let handle: ReceiverVmHandle | undefined;
+  let observedReceiver: unknown;
+  const cleanupAdapter = createIsolatedCleanupAdapter({
+    ...(options.cleanupAdapter ? { base: options.cleanupAdapter } : {}),
+    controller: options.controller,
+    getHandle: () => handle,
+  });
+  let checks: BuildCheckResult[] = [];
+  let jobError: string | undefined;
+  let assignment: VerifiedRunnerAssignment | undefined;
+  let assignmentEvidenceFile: string | undefined;
+  let assignmentEvidenceVerified = false;
+  let gpuRuntimeProvisioned = false;
+
+  const failureEvidence = (reason: string): void => {
+    try {
+      const written = writeRunnerAssignmentEvidence({
+        stateRoot: options.stateRoot,
+        signingKey,
+        payload: {
+          schemaVersion: 1,
+          runId: identity.runId,
+          runAttempt: identity.runAttempt,
+          runKey: identity.runKey,
+          mainSha,
+          candidateSha,
+          repositoryId: options.repositoryId,
+          repositoryFullName: options.repositoryFullName,
+          workflowPath: options.workflowPath,
+          event: expectation.event,
+          ref: expectation.ref,
+          jobName: options.expectedJobName,
+          jobId: assignment?.jobId ?? 0,
+          runnerId: options.runnerId,
+          runnerName: options.runnerName,
+          runnerLabel: options.runnerLabel,
+          receiverVmName: options.receiverVm.vmName,
+          receiverVmId: handle?.vmId ?? "belum-dibuat",
+          gpuRuntimeName: options.gpuRuntime.runtimeName,
+          assignmentDigest: assignment?.assignmentDigest ?? "0".repeat(64),
+          ok: false,
+          verifiedAt: now().toISOString(),
+          error: reason,
+        },
+      });
+      assignmentEvidenceFile = written.file;
+      assignmentEvidenceVerified = false;
+    } catch (error) {
+      jobError = `${reason}; gagal menulis bukti penugasan: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
+
+  try {
+    const created = createJitReceiverVm(
+      options.controller,
+      options.receiverVm,
+      options.encodedJitConfig,
+    );
+    handle = created.handle;
+    observedReceiver = created.observed;
+    registerResource(
+      prepared.inventoryFile,
+      {
+        kind: "vm",
+        id: handle.vmName,
+        metadata: {
+          role: "jit-receiver-vm",
+          vmId: handle.vmId,
+          runnerLabel: handle.runnerLabel,
+          nonce: handle.nonce,
+        },
+      },
+      now,
+    );
+    registerResource(
+      prepared.inventoryFile,
+      {
+        kind: "jitRunner",
+        id: String(options.runnerId),
+        metadata: {
+          runnerId: options.runnerId,
+          runnerName: options.runnerName,
+          runnerLabel: options.runnerLabel,
+        },
+      },
+      now,
+    );
+    const timeoutMs = options.assignment.timeoutMs ?? 5 * 60 * 1000;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new RuntimeError("Batas waktu verifikasi penugasan tidak valid");
+    }
+    const nowDate = now();
+    const provisioning: RunnerProvisioningPayload = {
+      ...expectation,
+      schemaVersion: 1,
+      runKey: identity.runKey,
+      receiverVmName: handle.vmName,
+      receiverVmId: handle.vmId,
+      createdAt: nowDate.toISOString(),
+      expiresAt: new Date(nowDate.getTime() + timeoutMs + 60_000).toISOString(),
+    };
+    const provisioningWritten = writeRunnerProvisioningRecord({
+      stateRoot: options.stateRoot,
+      record: provisioning,
+      signingKey,
+      now,
+    });
+    const proof = createIsolationProof(
+      options.receiverVm,
+      options.gpuRuntime,
+      observedReceiver,
+      true,
+      now,
+    );
+    const proofCheck = validateJitIsolationProof(proof);
+    if (!proofCheck.ok) throw new RuntimeIsolationError(proofCheck.errors.join("; "));
+
+    const assignmentResult = await waitForRunnerAssignment({
+      expected: expectationFromProvisioning(provisioningWritten.record),
+      provisioning: provisioningWritten.record,
+      token: options.assignment.token,
+      ...(options.assignment.apiUrl ? { apiUrl: options.assignment.apiUrl } : {}),
+      ...(options.assignment.fetchImpl ? { fetchImpl: options.assignment.fetchImpl } : {}),
+      timeoutMs,
+      ...(options.assignment.pollIntervalMs !== undefined
+        ? { pollIntervalMs: options.assignment.pollIntervalMs }
+        : {}),
+      ...(options.assignment.requestTimeoutMs !== undefined
+        ? { requestTimeoutMs: options.assignment.requestTimeoutMs }
+        : {}),
+      ...(options.assignment.sleep ? { sleep: options.assignment.sleep } : {}),
+      now: options.assignment.now ?? (() => now().getTime()),
+      ...(options.assignment.signal ? { signal: options.assignment.signal } : {}),
+    });
+    if (!assignmentResult.ok || !assignmentResult.assignment) {
+      throw new RuntimeIsolationError(
+        `Verifikasi penugasan runner gagal: ${assignmentResult.errors.join("; ")}`,
+      );
+    }
+    assignment = assignmentResult.assignment;
+    const observedAgain = options.controller.observeReceiverVm(handle);
+    const recheck = verifyObservedReceiverVm({
+      handle,
+      spec: options.receiverVm,
+      observed: observedAgain,
+    });
+    if (!recheck.ok) throw new RuntimeIsolationError(recheck.errors.join("; "));
+    if (options.assignment.signal?.aborted) {
+      throw new RuntimeIsolationError("Run dibatalkan setelah verifikasi penugasan");
+    }
+    const evidenceWritten = writeRunnerAssignmentEvidence({
+      stateRoot: options.stateRoot,
+      signingKey,
+      payload: {
+        schemaVersion: 1,
+        runId: identity.runId,
+        runAttempt: identity.runAttempt,
+        runKey: identity.runKey,
+        mainSha,
+        candidateSha,
+        repositoryId: assignment.repositoryId,
+        repositoryFullName: assignment.repositoryFullName,
+        workflowPath: assignment.workflowPath,
+        event: assignment.event,
+        ref: assignment.ref,
+        jobName: assignment.jobName,
+        jobId: assignment.jobId,
+        runnerId: assignment.runnerId,
+        runnerName: assignment.runnerName,
+        runnerLabel: assignment.runnerLabel,
+        receiverVmName: handle.vmName,
+        receiverVmId: handle.vmId,
+        gpuRuntimeName: options.gpuRuntime.runtimeName,
+        assignmentDigest: assignment.assignmentDigest,
+        ok: true,
+        verifiedAt: assignment.verifiedAt,
+      },
+    });
+    assignmentEvidenceFile = evidenceWritten.file;
+    assignmentEvidenceVerified = true;
+
+    const provisioned = provisionPreparedRun(prepared, {
+      stateRoot: options.stateRoot,
+      backend: options.backend ?? createDockerRuntimeBackend({ deferComposeStart: true }),
+      runner: options.runner ?? defaultCommandRunner,
+      gpu: options.gpu,
+      ...(options.verifyGpuAfterStart ? { verifyGpuAfterStart: options.verifyGpuAfterStart } : {}),
+      repoRoot: options.repoRoot,
+      now,
+      releaseHostLockOnError: false,
+    });
+    gpuRuntimeProvisioned = true;
+    if (options.assignment.signal?.aborted) {
+      throw new RuntimeIsolationError("Run dibatalkan sebelum suite GPU dimulai");
+    }
+    const outcome = options.suite(provisioned, assignment);
+    checks = outcome.checks;
+    jobError = outcome.error;
+    if (options.assignment.signal?.aborted) {
+      throw new RuntimeIsolationError("Run dibatalkan setelah suite GPU dijalankan");
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    jobError = reason;
+    try {
+      cancelRunLease({ stateRoot: options.stateRoot, runKey: identity.runKey, now });
+    } catch {}
+    if (!assignmentEvidenceVerified) {
+      failureEvidence(reason);
+    }
+    if (checks.length === 0 || checks.every((entry) => entry.result === "success")) {
+      checks = [
+        {
+          name: assignmentEvidenceVerified ? "provision-or-execute" : "runner-assignment",
+          result: "failure",
+        },
+      ];
+    }
+  }
+  if (
+    jobError !== undefined &&
+    checks.length > 0 &&
+    checks.every((entry) => entry.result === "success")
+  ) {
+    checks = [...checks, { name: "suite", result: "failure" }];
+  }
+
+  if (handle) {
+    const vmName = handle.vmName;
+    const inventory = loadRunInventory(options.stateRoot, identity.runKey);
+    const vmRegistered = inventory?.resources.some(
+      (resource) => resource.kind === "vm" && resource.id === vmName,
+    );
+    if (!vmRegistered) {
+      const destroyed = options.controller.destroyReceiverVm(handle);
+      if (!destroyed.ok) {
+        jobError = `${jobError ?? "cleanup"}; VM penerima tidak wajib terdaftar dan gagal dimusnahkan: ${destroyed.errors.join("; ")}`;
+      }
+      if (options.controller.removeJitRegistration) {
+        options.controller.removeJitRegistration(options.runnerId);
+      }
+    }
+  }
+
+  const checksPassed =
+    jobError === undefined &&
+    assignment !== undefined &&
+    assignmentEvidenceVerified &&
+    checks.length > 0 &&
+    checks.every((item) => item.result === "success");
+  let finish: ReturnType<typeof finishRun> | ReturnType<typeof finalizeRun>;
+  try {
+    const finishOptions: FinishRunOptions = {
+      stateRoot: options.stateRoot,
+      runKey: identity.runKey,
+      signingKey,
+      adapter: cleanupAdapter,
+      protectedPaths: options.protectedPaths,
+      now,
+      hostLock: prepared.hostLock,
+      checksPassed,
+      checks,
+      ...(options.publishBuildCache ? { publishBuildCache: true } : {}),
+      ...(options.buildMetadataPath ? { buildMetadataPath: options.buildMetadataPath } : {}),
+      ...(options.expectedBuild ? { expectedBuild: options.expectedBuild } : {}),
+      ...(options.cacheRoot ? { cacheRoot: options.cacheRoot } : {}),
+    };
+    finish = finishRun(finishOptions);
+  } catch (error) {
+    const fallback = finalizeRun({
+      stateRoot: options.stateRoot,
+      runKey: identity.runKey,
+      signingKey,
+      adapter: cleanupAdapter,
+      protectedPaths: options.protectedPaths,
+      now,
+      hostLock: prepared.hostLock,
+    });
+    finish = { ...fallback, publishedCacheKeys: [] };
+    if (jobError === undefined) {
+      jobError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  const publishedCacheKeys = "publishedCacheKeys" in finish ? finish.publishedCacheKeys : [];
+  const promotionAllowed =
+    jobError === undefined &&
+    assignment !== undefined &&
+    assignmentEvidenceVerified &&
+    checks.length > 0 &&
+    checks.every((check) => check.result === "success") &&
+    finish.cleanup.ok;
+  const receiverVmDestroyed =
+    handle !== undefined && !finish.cleanup.residue.some((entry) => entry.startsWith("vm:"));
+  return {
+    started: prepared,
+    checks,
+    ...(jobError ? { jobError } : {}),
+    evidence: finish.evidence,
+    evidenceFile: finish.evidenceFile,
+    cleanup: finish.cleanup,
+    publishedCacheKeys,
+    promotionAllowed,
+    ...(assignment ? { assignment } : {}),
+    ...(assignmentEvidenceFile ? { assignmentEvidenceFile } : {}),
+    receiverVmDestroyed,
+    gpuRuntimeProvisioned,
+  };
+}
+
 export function finalizeSupervisedRun(options: {
   stateRoot: string;
   runKey: string;
@@ -401,6 +983,8 @@ export function verifySupervisedPromotion(options: {
   sha: string;
   signingKey: string;
   checks: BuildCheckResult[];
+  mainSha?: string | undefined;
+  requireAssignment?: boolean | undefined;
   now?: (() => Date) | undefined;
 }): { ok: boolean; errors: string[] } {
   const identity = validateRunIdentity(options.runId, options.runAttempt);
@@ -411,6 +995,8 @@ export function verifySupervisedPromotion(options: {
     sha: options.sha,
     signingKey: options.signingKey,
     checks: options.checks,
+    ...(options.mainSha ? { mainSha: options.mainSha } : {}),
+    ...(options.requireAssignment ? { requireAssignment: options.requireAssignment } : {}),
     now: options.now,
   });
   return { ok: gate.ok, errors: gate.errors };
@@ -511,6 +1097,214 @@ export function writeSanitizedDiagnostic(options: {
   return file;
 }
 
+export const TRUSTED_STAGING_SUITE_TIMEOUT_MS = 160 * 60 * 1000;
+
+const FORBIDDEN_SUITE_EXTRA_ENV_KEY =
+  /(?:PRIVATE_KEY|SSH|HMAC|SIGNING|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH|RUNNER_TRACKING_ID|RUNNER_TEMP|RUNNER_NAME|GITHUB_ACTIONS|GEMASTIK_JIT_RECEIVER_VM)/i;
+
+export interface TrustedStagingSuiteOptions {
+  runner: CommandRunner;
+  controllerRoot: string;
+  candidateDir: string;
+  runRoot: string;
+  outputFile: string;
+  identity: {
+    runId: string;
+    runAttempt: string;
+    mainSha: string;
+    candidateSha: string;
+    repositoryFullName: string;
+    repositoryId: number;
+    correlationId: string;
+    mode: "warm" | "cold";
+    assignmentDigest: string;
+    receiverVmName: string;
+    gpuRuntimeName: string;
+  };
+  dockerHost?: string | undefined;
+  timeoutMs?: number | undefined;
+  extraEnv?: Record<string, string> | undefined;
+}
+
+export function runTrustedStagingSuite(options: TrustedStagingSuiteOptions): SupervisedJobOutcome {
+  const controllerRoot = path.resolve(options.controllerRoot);
+  const candidateDir = path.resolve(options.candidateDir);
+  const runRoot = path.resolve(options.runRoot);
+  const outputFile = path.resolve(options.outputFile);
+  let script: string;
+  try {
+    script = safeJoin(controllerRoot, "scripts", "staging-suite.ts");
+  } catch (error) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (!existsSync(script)) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: `Skrip suite pengendali tidak ditemukan: ${script}`,
+    };
+  }
+  const extraEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(options.extraEnv ?? {})) {
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key) || FORBIDDEN_SUITE_EXTRA_ENV_KEY.test(key)) continue;
+    if (typeof value === "string") extraEnv[key] = value;
+  }
+  const homeDir = path.join(runRoot, "home");
+  const tmpDir = path.join(runRoot, "tmp");
+  const npmCacheDir = path.join(runRoot, "cache", "npm");
+  const playwrightCacheDir = path.join(runRoot, "cache", "playwright");
+  const env: Record<string, string> = {
+    PATH: process.env["PATH"] ?? "",
+    ...extraEnv,
+    HOME: homeDir,
+    TMPDIR: tmpDir,
+    TMP: tmpDir,
+    TEMP: tmpDir,
+    XDG_CACHE_HOME: path.join(runRoot, "cache"),
+    NPM_CONFIG_CACHE: npmCacheDir,
+    npm_config_cache: npmCacheDir,
+    PLAYWRIGHT_BROWSERS_PATH: playwrightCacheDir,
+    STAGING_EXECUTION_RUNTIME: "supervisor-gpu-runtime",
+    STAGING_ASSIGNMENT_DIGEST: options.identity.assignmentDigest,
+    STAGING_RECEIVER_VM: options.identity.receiverVmName,
+    STAGING_GPU_RUNTIME: options.identity.gpuRuntimeName,
+    GITHUB_RUN_ID: options.identity.runId,
+    GITHUB_RUN_ATTEMPT: options.identity.runAttempt,
+    STAGING_RUN_KEY: `${options.identity.runId}-${options.identity.runAttempt}`,
+    GITHUB_REPOSITORY: options.identity.repositoryFullName,
+    GITHUB_REPOSITORY_ID: String(options.identity.repositoryId),
+    CANDIDATE_SHA: options.identity.candidateSha,
+    EXPECTED_MAIN_SHA: options.identity.mainSha,
+    CORRELATION_ID: options.identity.correlationId,
+    MODE: options.identity.mode,
+  };
+  const dockerHost = options.dockerHost ?? process.env["DOCKER_HOST"];
+  if (dockerHost) {
+    if (!dockerHost.startsWith("unix:///") || process.env["DOCKER_CONTEXT"]) {
+      return {
+        checks: [{ name: "staging-suite", result: "failure" }],
+        error: "DOCKER_HOST suite staging harus berupa socket Unix rootless tanpa DOCKER_CONTEXT",
+      };
+    }
+    env["DOCKER_HOST"] = dockerHost;
+  }
+  try {
+    ensureDir(homeDir, 0o700);
+    ensureDir(tmpDir, 0o700);
+    ensureDir(npmCacheDir, 0o700);
+    ensureDir(playwrightCacheDir, 0o700);
+  } catch (error) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const result = options.runner.run(
+    process.execPath,
+    [
+      script,
+      "--run-root",
+      runRoot,
+      "--candidate-dir",
+      candidateDir,
+      "--controller-root",
+      controllerRoot,
+      "--output",
+      outputFile,
+    ],
+    {
+      cwd: candidateDir,
+      env,
+      timeoutMs: options.timeoutMs ?? TRUSTED_STAGING_SUITE_TIMEOUT_MS,
+    },
+  );
+  if (result.error || result.status !== 0) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: sanitizeDiagnosticText(
+        result.error ??
+          `suite staging gagal (kode ${String(result.status ?? "unknown")}): ${result.stderr || result.stdout}`,
+      ),
+    };
+  }
+  if (!existsSync(outputFile)) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: "Bukti suite staging tidak dihasilkan",
+    };
+  }
+  let raw: unknown;
+  try {
+    raw = readJsonFile(outputFile);
+  } catch (error) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: `Bukti suite staging rusak: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!isRecord(raw)) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: "Struktur bukti suite staging tidak valid",
+    };
+  }
+  const execution = isRecord(raw["execution"]) ? raw["execution"] : {};
+  if (
+    raw["candidateSha"] !== options.identity.candidateSha ||
+    raw["expectedMainSha"] !== options.identity.mainSha ||
+    String(raw["runId"]) !== options.identity.runId ||
+    String(raw["runAttempt"]) !== options.identity.runAttempt ||
+    raw["assignmentDigest"] !== options.identity.assignmentDigest ||
+    execution["runtime"] !== "supervisor-gpu-runtime" ||
+    execution["receiverVm"] !== options.identity.receiverVmName ||
+    execution["gpuRuntime"] !== options.identity.gpuRuntimeName ||
+    execution["runnerVmSeparated"] !== true
+  ) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error:
+        "Bukti suite staging tidak terikat pada identitas run, penugasan, dan pemisahan runtime",
+    };
+  }
+  if (!isUnknownArray(raw["checks"]) || raw["checks"].length === 0) {
+    return {
+      checks: [{ name: "staging-suite", result: "failure" }],
+      error: "Daftar pemeriksaan suite staging kosong",
+    };
+  }
+  const checks: BuildCheckResult[] = [];
+  for (const entry of raw["checks"]) {
+    if (!isRecord(entry) || typeof entry["name"] !== "string" || !entry["name"]) {
+      return {
+        checks: [{ name: "staging-suite", result: "failure" }],
+        error: "Entri pemeriksaan suite staging tidak valid",
+      };
+    }
+    const resultValue: BuildCheckResult["result"] =
+      entry["status"] === "success"
+        ? "success"
+        : entry["status"] === "skipped"
+          ? "skipped"
+          : entry["status"] === "cancelled"
+            ? "cancelled"
+            : "failure";
+    checks.push({ name: entry["name"], result: resultValue });
+  }
+  const failed = checks.filter((entry) => entry.result !== "success");
+  return {
+    checks,
+    ...(failed.length > 0
+      ? {
+          error: `Pemeriksaan suite tidak sukses: ${failed
+            .map((entry) => `${entry.name}=${entry.result}`)
+            .join(", ")}`,
+        }
+      : {}),
+  };
+}
+
 function parseCli(argv: string[]): {
   command: string;
   options: Record<string, string | boolean>;
@@ -600,7 +1394,7 @@ function supervisorUsage(): string {
     "  finalize --state-root <dir> --run-key <key> --signing-key-file <path> [--docker]",
     "  watchdog --state-root <dir> --work-root <dir> --signing-key-file <path> [--docker]",
     "  verify-cleanup --state-root <dir> --run-id <id> --run-attempt <n> --sha <sha> --signing-key-file <path>",
-    "  verify-promotion --state-root <dir> --run-id <id> --run-attempt <n> --sha <sha> --signing-key-file <path> --checks-file <path>",
+    "  verify-promotion --state-root <dir> --run-id <id> --run-attempt <n> --sha <sha> --signing-key-file <path> --checks-file <path> [--main-sha <sha>] [--require-assignment]",
     "  sanitize --input <path> --output <path> [--secret <value>]",
   ].join("\n");
 }
@@ -723,6 +1517,7 @@ function supervisorCliMain(): void {
     return;
   }
   if (command === "verify-promotion") {
+    const mainSha = optionalOption(options, "main-sha");
     const result = verifySupervisedPromotion({
       stateRoot: requiredOption(options, "state-root"),
       runId: requiredOption(options, "run-id"),
@@ -730,6 +1525,8 @@ function supervisorCliMain(): void {
       sha: requiredOption(options, "sha"),
       signingKey: signingKeyFromOptions(options),
       checks: parseChecksOption(options),
+      ...(mainSha ? { mainSha } : {}),
+      ...(options["require-assignment"] === true ? { requireAssignment: true } : {}),
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     if (!result.ok) process.exitCode = 1;

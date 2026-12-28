@@ -114,10 +114,6 @@ jobs:
               node scripts/verify-trusted-quality.ts "$BASE" "$CANDIDATE"
               return
             fi
-            if [[ -f scripts/verify-trusted-quality.mjs ]]; then
-              node scripts/verify-trusted-quality.mjs "$BASE" "$CANDIDATE"
-              return
-            fi
             echo "::error::Verifier trusted-quality tidak ditemukan pada checkout main $TRUSTED_SHA" >&2
             return 1
           }
