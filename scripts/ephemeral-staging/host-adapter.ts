@@ -367,6 +367,7 @@ function buildWorkerEnvironment(
     "PUBLIC_VERIFIER_TOKEN_FILE",
     "GEMASTIK_VERIFIER_APP_FILE",
     "GEMASTIK_GITHUB_API_URL",
+    "GEMASTIK_RUNTIME_GID",
     "DOCKER_HOST",
   ]) {
     const value = env[key];
