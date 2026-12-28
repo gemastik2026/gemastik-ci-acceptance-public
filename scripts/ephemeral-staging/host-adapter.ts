@@ -221,6 +221,19 @@ function defaultEnsureDirectory(directory: string): void {
   accessSync(directory, constants.W_OK | constants.X_OK);
 }
 
+function scopedCommandRunner(base: CommandRunner, env: NodeJS.ProcessEnv): CommandRunner {
+  const dockerHost = env["DOCKER_HOST"];
+  if (typeof dockerHost !== "string" || !dockerHost.startsWith("unix:///")) return base;
+  return {
+    run(command, args, options = {}) {
+      return base.run(command, args, {
+        ...options,
+        env: { ...(options.env ?? {}), DOCKER_HOST: options.env?.["DOCKER_HOST"] ?? dockerHost },
+      });
+    },
+  };
+}
+
 function createPreflight(
   dependencies: HostAdapterDependencies,
 ): NonNullable<BrokerSupervisorAdapter["preflight"]> {
@@ -1208,7 +1221,13 @@ export function createBrokerAdapter(input: {
   supervisor: BrokerSupervisorAdapter;
 } {
   const { config, env } = input;
-  const dependencies = input.dependencies ?? {};
+  const rawDependencies = input.dependencies ?? {};
+  const dependencies: HostAdapterDependencies = {
+    ...rawDependencies,
+    ...(rawDependencies.commandRunner
+      ? {}
+      : { commandRunner: scopedCommandRunner(defaultCommandRunner, env) }),
+  };
   const launcherConfig = loadReceiverLauncherConfig(config, env, dependencies);
   const launcher =
     dependencies.launcher ??
