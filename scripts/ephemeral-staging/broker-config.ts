@@ -241,23 +241,20 @@ export function validateBrokerConfig(input: unknown): BrokerConfig {
 }
 
 function readRegularFileNoFollow(file: string, label: string, maxBytes: number): string {
-  let linkStat: ReturnType<typeof lstatSync>;
-  try {
-    linkStat = lstatSync(file);
-  } catch {
-    fail(`${label} tidak ditemukan`);
-  }
-  if (linkStat.isSymbolicLink()) fail(`${label} tidak boleh berupa symlink`);
-  if (!linkStat.isFile()) fail(`${label} harus berupa berkas reguler`);
-  if (process.platform !== "win32" && (linkStat.mode & 0o022) !== 0) {
-    fail(`${label} tidak boleh dapat ditulis grup atau pengguna lain`);
-  }
   let fd: number | undefined;
   try {
     const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
     try {
       fd = openSync(file, constants.O_RDONLY | noFollow);
     } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        fail(`${label} tidak ditemukan`);
+      }
       if (
         typeof error === "object" &&
         error !== null &&
@@ -270,8 +267,13 @@ function readRegularFileNoFollow(file: string, label: string, maxBytes: number):
     }
     const stat = fstatSync(fd);
     if (!stat.isFile()) fail(`${label} harus berupa berkas reguler`);
-    if (process.platform !== "win32" && (stat.dev !== linkStat.dev || stat.ino !== linkStat.ino)) {
-      fail(`${label} berubah saat dibaca`);
+    if (process.platform === "win32") {
+      const linkStat = lstatSync(file);
+      if (linkStat.isSymbolicLink()) fail(`${label} tidak boleh berupa symlink`);
+      if (!linkStat.isFile()) fail(`${label} harus berupa berkas reguler`);
+    }
+    if (process.platform !== "win32" && (stat.mode & 0o022) !== 0) {
+      fail(`${label} tidak boleh dapat ditulis grup atau pengguna lain`);
     }
     if (stat.size > maxBytes) fail(`${label} melebihi batas ukuran`);
     return readFileSync(fd, "utf8");

@@ -116,7 +116,8 @@ export async function postCommitStatus({
   }
   const parsed = parseJson(text, "respons status");
   if (!isRecord(parsed)) fail("Respons status tidak valid");
-  const id = requirePositiveInteger(parsed["id"], "status.id");
+  const { id: rawId } = parsed;
+  const id = requirePositiveInteger(rawId, "status.id");
   return { id, repository: repo, sha: commitSha, state: commitState, context: statusContext };
 }
 

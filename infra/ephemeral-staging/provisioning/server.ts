@@ -104,15 +104,21 @@ function safeErrorText(error: unknown): string {
     .slice(0, 300);
 }
 
-const PAGE_STYLE = [
+function joinLines(parts: readonly string[]): string {
+  let result = "";
+  for (const part of parts) result += part + "\n";
+  return result.slice(0, -1);
+}
+
+const PAGE_STYLE = joinLines([
   "body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.5;color:#1f2328}",
   "form{margin:1.25rem 0}button{font:inherit;padding:.55rem 1rem;cursor:pointer}",
   "code{background:#f6f8fa;padding:.1rem .3rem;border-radius:4px}",
   "li{margin:.35rem 0}.ok{color:#1a7f37}.warn{color:#9a6700}.err{color:#cf222e}",
-].join("\n");
+]);
 
 function page(title: string, body: string): string {
-  return [
+  return joinLines([
     "<!doctype html>",
     '<html lang="id">',
     "<head>",
@@ -127,7 +133,7 @@ function page(title: string, body: string): string {
     body,
     "</body>",
     "</html>",
-  ].join("\n");
+  ]);
 }
 
 function sendHtml(
@@ -221,7 +227,7 @@ function renderHome(records: readonly ProvisioningRecord[], config: ServerConfig
     .join("\n");
   return page(
     "Provisioning GitHub App profil " + config.profile,
-    [
+    joinLines([
       "<h1>Provisioning empat GitHub App profil " + escapeHtml(config.profile) + "</h1>",
       "<p>Organisasi: <code>" +
         escapeHtml(config.organization) +
@@ -234,7 +240,7 @@ function renderHome(records: readonly ProvisioningRecord[], config: ServerConfig
       "<ul>",
       items,
       "</ul>",
-    ].join("\n"),
+    ]),
   );
 }
 
@@ -257,7 +263,7 @@ function renderRegister(
     : "Kunci privat hanya berada di memori proses sampai variabel dan secret environment tertulis.";
   return page(
     "Daftarkan " + record.app.name,
-    [
+    joinLines([
       "<h1>Daftarkan " + escapeHtml(record.app.name) + "</h1>",
       "<p>Profil: <code>" +
         escapeHtml(config.profile) +
@@ -276,7 +282,7 @@ function renderRegister(
       '<button type="submit">Buka GitHub dan buat GitHub App</button>',
       "</form>",
       "<p>Jangan muat ulang halaman ini setelah melanjutkan; state CSRF hanya berlaku sekali.</p>",
-    ].join("\n"),
+    ]),
   );
 }
 
@@ -299,7 +305,7 @@ function renderInstall(
     : "Verifikasi instalasi lalu simpan variabel dan secret";
   return page(
     "Instal " + app.name,
-    [
+    joinLines([
       "<h1>Instal " + escapeHtml(app.name) + "</h1>",
       "<p>App sudah dibuat dengan ID <code>" +
         String(record.appId) +
@@ -324,7 +330,7 @@ function renderInstall(
       '<button type="submit">' + escapeHtml(verifyLabel) + "</button>",
       "</form>",
       '<p><a href="/">Kembali ke daftar</a></p>',
-    ].join("\n"),
+    ]),
   );
 }
 
@@ -352,14 +358,14 @@ function renderDone(
     ? hostInstalled
       ? "<p>App verifier host-only: tidak ada variabel atau secret yang ditulis ke environment GitHub Actions. Kredensial disimpan aman di host supervisor dan kunci privat sudah dihapus dari memori proses ini tanpa pernah ditampilkan.</p>"
       : "<p>App verifier host-only: tidak ada variabel atau secret yang ditulis ke environment GitHub Actions. Kunci privat sudah dihapus dari memori proses ini dan tidak pernah ditampilkan atau disimpan plaintext. Belum ada kanal penyimpanan kunci host yang teruji, sehingga status pemasangan host tetap <strong>pending pemasangan host</strong> dan provisioning belum lengkap.</p>"
-    : [
+    : joinLines([
         "<p>Kredensial berikut telah ditulis ke repo <code>" +
           escapeHtml(config.settingsRepository) +
           "</code> tanpa mencetak atau menyimpan kunci privat dalam bentuk plaintext:</p>",
         "<ul>",
         summary,
         "</ul>",
-      ].join("\n");
+      ]);
   let finished: string;
   if (allTerminal && anyPendingHost) {
     finished =
@@ -380,7 +386,7 @@ function renderDone(
       : "Selesai: " + record.app.name;
   return page(
     title,
-    [
+    joinLines([
       heading,
       "<p>Profil <code>" +
         escapeHtml(config.profile) +
@@ -393,18 +399,18 @@ function renderDone(
         "</code>).</p>",
       hostOnlyNote,
       finished,
-    ].join("\n"),
+    ]),
   );
 }
 
 function renderError(_status: number, title: string, message: string): string {
   return page(
     title,
-    [
+    joinLines([
       '<h1 class="err">' + escapeHtml(title) + "</h1>",
       "<p>" + escapeHtml(message) + "</p>",
       '<p><a href="/">Kembali ke daftar</a></p>',
-    ].join("\n"),
+    ]),
   );
 }
 
@@ -704,7 +710,7 @@ export async function startProvisioningServer(
         422,
         page(
           "Verifikasi instalasi gagal",
-          [
+          joinLines([
             '<h1 class="err">Verifikasi instalasi gagal</h1>',
             "<p>" + escapeHtml(message) + "</p>",
             "<p>Tidak ada variabel atau secret yang ditulis. Pastikan instalasi memakai <strong>Only select repositories</strong> tepat pada <code>" +
@@ -714,7 +720,7 @@ export async function startProvisioningServer(
             '<button type="submit">Verifikasi ulang</button>',
             "</form>",
             '<p><a href="/">Kembali ke daftar</a></p>',
-          ].join("\n"),
+          ]),
         ),
         pageHeaders(),
       );
@@ -738,7 +744,7 @@ export async function startProvisioningServer(
           502,
           page(
             "Pemasangan kredensial host gagal",
-            [
+            joinLines([
               '<h1 class="err">Pemasangan kredensial host gagal</h1>',
               "<p>" + escapeHtml(message) + "</p>",
               "<p>Instalasi sudah terverifikasi tetapi kredensial verifier belum tersimpan di host. Perbaiki akses supervisor lalu coba lagi; kunci privat tetap hanya di memori proses ini.</p>",
@@ -746,7 +752,7 @@ export async function startProvisioningServer(
               '<button type="submit">Verifikasi dan simpan ulang</button>',
               "</form>",
               '<p><a href="/">Kembali ke daftar</a></p>',
-            ].join("\n"),
+            ]),
           ),
           pageHeaders(),
         );
@@ -774,7 +780,7 @@ export async function startProvisioningServer(
             422,
             page(
               "Verifikasi environment gagal",
-              [
+              joinLines([
                 '<h1 class="err">Verifikasi environment gagal</h1>',
                 "<p>" + escapeHtml(message) + "</p>",
                 "<p>Tidak ada variabel atau secret yang ditulis. Pastikan setiap Environment terkait memiliki tepat satu kebijakan branch <code>main</code> tanpa tag atau all/protected branches, lalu coba lagi.</p>",
@@ -782,7 +788,7 @@ export async function startProvisioningServer(
                 '<button type="submit">Verifikasi ulang</button>',
                 "</form>",
                 '<p><a href="/">Kembali ke daftar</a></p>',
-              ].join("\n"),
+              ]),
             ),
             pageHeaders(),
           );
@@ -794,7 +800,7 @@ export async function startProvisioningServer(
           500,
           page(
             "Penyimpanan kredensial gagal",
-            [
+            joinLines([
               '<h1 class="err">Penyimpanan kredensial gagal</h1>',
               "<p>" + escapeHtml(message) + "</p>",
               "<p>Instalasi sudah terverifikasi. Perbaiki autentikasi gh lalu coba lagi; kunci privat tetap hanya di memori proses ini.</p>",
@@ -802,7 +808,7 @@ export async function startProvisioningServer(
               '<button type="submit">Verifikasi dan simpan ulang</button>',
               "</form>",
               '<p><a href="/">Kembali ke daftar</a></p>',
-            ].join("\n"),
+            ]),
           ),
           pageHeaders(),
         );

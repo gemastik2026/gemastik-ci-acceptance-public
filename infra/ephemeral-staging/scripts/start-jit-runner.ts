@@ -103,7 +103,7 @@ interface StartJitRunnerDeps {
 }
 
 function normalizeArgKey(key: string): string {
-  return key.replaceAll("_", "-");
+  return key.replace(/_/g, "-");
 }
 
 function findRawArg(

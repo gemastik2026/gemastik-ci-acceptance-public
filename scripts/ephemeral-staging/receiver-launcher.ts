@@ -321,27 +321,22 @@ function verifyPinnedFile(input: {
 }): { path: string; sha256: string; size: number } {
   const resolvedPath = requireAbsolutePath(input.path, input.label);
   const expected = requireDigest(input.sha256, `Digest ${input.label}`);
-  let linkStat: Stats;
-  try {
-    linkStat = lstatSync(resolvedPath);
-  } catch {
-    fail(`${input.label} tidak tersedia`);
-  }
-  if (linkStat.isSymbolicLink()) fail(`${input.label} tidak boleh berupa symlink`);
-  if (!linkStat.isFile()) fail(`${input.label} harus berupa berkas reguler`);
   let fd: number | undefined;
   try {
     const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
     try {
       fd = openSync(resolvedPath, constants.O_RDONLY | noFollow);
     } catch (error) {
+      if (errorCode(error) === "ENOENT") fail(`${input.label} tidak tersedia`);
       if (errorCode(error) === "ELOOP") fail(`${input.label} tidak boleh berupa symlink`);
       fail(`${input.label} tidak dapat dibaca`);
     }
     const stat = fstatSync(fd);
     if (!stat.isFile()) fail(`${input.label} harus berupa berkas reguler`);
-    if (process.platform !== "win32" && (stat.dev !== linkStat.dev || stat.ino !== linkStat.ino)) {
-      fail(`${input.label} berubah saat verifikasi`);
+    if (process.platform === "win32") {
+      const linkStat = lstatSync(resolvedPath);
+      if (linkStat.isSymbolicLink()) fail(`${input.label} tidak boleh berupa symlink`);
+      if (!linkStat.isFile()) fail(`${input.label} harus berupa berkas reguler`);
     }
     if (process.platform !== "win32") {
       if (input.kind === "executable") {
@@ -403,20 +398,13 @@ function defaultProbeKvm(devicePath: string): void {
     fail("Probe KVM belum tersedia di platform ini");
   }
   const resolved = requireAbsolutePath(devicePath, "kvmDevicePath");
-  let linkStat: Stats;
-  try {
-    linkStat = lstatSync(resolved);
-  } catch {
-    fail("Perangkat KVM tidak tersedia");
-  }
-  if (linkStat.isSymbolicLink()) fail("Perangkat KVM tidak boleh berupa symlink");
-  if (!linkStat.isCharacterDevice()) fail("Perangkat KVM bukan character device");
   const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
   let fd: number | undefined;
   try {
     try {
       fd = openSync(resolved, constants.O_RDWR | noFollow);
     } catch (error) {
+      if (errorCode(error) === "ENOENT") fail("Perangkat KVM tidak tersedia");
       if (errorCode(error) === "ELOOP") fail("Perangkat KVM tidak boleh berupa symlink");
       fail("Probe KVM gagal: perangkat KVM tidak dapat dibuka");
     }

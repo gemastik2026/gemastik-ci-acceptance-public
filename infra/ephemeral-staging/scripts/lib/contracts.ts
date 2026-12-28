@@ -164,8 +164,8 @@ export function parseArgs(argv: readonly string[]): Map<string, string | true> {
 
 function aliasKeys(key: string): string[] {
   const candidates = [key];
-  if (key.includes("-")) candidates.push(key.replaceAll("-", "_"));
-  if (key.includes("_")) candidates.push(key.replaceAll("_", "-"));
+  if (key.includes("-")) candidates.push(key.replace(/-/g, "_"));
+  if (key.includes("_")) candidates.push(key.replace(/_/g, "-"));
   return [...new Set(candidates)];
 }
 

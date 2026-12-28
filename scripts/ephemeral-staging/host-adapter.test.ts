@@ -1087,43 +1087,37 @@ void test("Token verifier dapat dibuat dari kredensial App host-only tanpa menul
     writeSecretFile(privateKeyPath, privateKey.export({ type: "pkcs8", format: "pem" }).toString());
     const appPath = path.join(root, "verifier-app.json");
     writeSecretFile(appPath, JSON.stringify({ appId: 123, installationId: 456, privateKeyPath }));
-    let capturedUrl = "";
-    let capturedInit: RequestInit | undefined;
-    const fetchImpl = ((input: string | URL | Request, init?: RequestInit) => {
-      capturedUrl =
-        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      capturedInit = init;
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({ token: "ghs_token_app_rahasia", expires_at: "2026-01-01T01:00:00Z" }),
-          {
-            status: 201,
-          },
-        ),
-      );
-    }) as typeof fetch;
+    const mintedInputs: Array<{
+      appId: number;
+      installationId: number;
+      privateKey: string;
+      apiUrl: string;
+      repository: string;
+      nowSeconds?: number | undefined;
+    }> = [];
+    const mintToken = (input: (typeof mintedInputs)[number]) => {
+      mintedInputs.push(input);
+      return Promise.resolve({
+        token: "ghs_token_app_rahasia",
+        expiresAt: "2026-01-01T01:00:00Z",
+      });
+    };
     const token = await resolveVerifierToken({
       config,
       env: { GEMASTIK_VERIFIER_APP_FILE: appPath },
-      fetchImpl,
+      mintToken,
       now: () => NOW,
     });
     assert.equal(token, "ghs_token_app_rahasia");
-    assert.equal(capturedUrl, "https://api.github.com/app/installations/456/access_tokens");
-    assert.ok(capturedInit);
-    assert.equal(capturedInit.method, "POST");
-    const headers = new Headers(capturedInit.headers);
-    assert.match(headers.get("authorization") ?? "", /^Bearer eyJ/);
-    const bodyText = capturedInit.body;
-    assert.equal(typeof bodyText, "string");
-    const body: unknown = JSON.parse(typeof bodyText === "string" ? bodyText : "{}");
-    assert.ok(isRecord(body));
-    assert.deepEqual(body["permissions"], {
-      actions: "read",
-      contents: "read",
-      metadata: "read",
-    });
-    assert.deepEqual(body["repository_names"], ["gemastik"]);
+    assert.equal(mintedInputs.length, 1);
+    const minted = mintedInputs[0];
+    assert.ok(minted);
+    assert.equal(minted.appId, 123);
+    assert.equal(minted.installationId, 456);
+    assert.equal(minted.apiUrl, "https://api.github.com");
+    assert.equal(minted.repository, "gemastik2026/gemastik");
+    assert.match(minted.privateKey, /BEGIN PRIVATE KEY/);
+    assert.equal(minted.nowSeconds, Math.floor(NOW.getTime() / 1000));
     assert.equal(readFileSync(appPath, "utf8").includes("BEGIN PRIVATE KEY"), false);
     if (process.platform !== "win32") {
       chmodSync(appPath, 0o644);
@@ -1132,7 +1126,7 @@ void test("Token verifier dapat dibuat dari kredensial App host-only tanpa menul
           resolveVerifierToken({
             config,
             env: { GEMASTIK_VERIFIER_APP_FILE: appPath },
-            fetchImpl,
+            mintToken,
             now: () => NOW,
           }),
         /root-only/i,

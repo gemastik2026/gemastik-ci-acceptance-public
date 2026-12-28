@@ -290,7 +290,7 @@ def main() -> int:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server.bind(socket_display)
-        os.chmod(socket_display, 0o660)
+        os.chmod(socket_display, 0o600)
         server.listen(8)
     except OSError as exc:
         log(f"gagal listen {socket_display}: {exc}")
