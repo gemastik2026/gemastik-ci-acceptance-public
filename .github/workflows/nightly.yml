@@ -208,7 +208,7 @@ jobs:
       SUPERVISOR_KNOWN_HOSTS: ${{ secrets.SUPERVISOR_KNOWN_HOSTS }}
       SUPERVISOR_SIGNING_KEY: ${{ secrets.SUPERVISOR_SIGNING_KEY }}
     permissions:
-      actions: write # izin: batalkan run gagal provisioning
+      actions: write # izin: pembatalan-run
       contents: read
   promote:
     name: promote
