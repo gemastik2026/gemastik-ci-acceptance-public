@@ -1161,8 +1161,17 @@ export function runTrustedStagingSuite(options: TrustedStagingSuiteOptions): Sup
   const tmpDir = path.join(runRoot, "tmp");
   const npmCacheDir = path.join(runRoot, "cache", "npm");
   const playwrightCacheDir = path.join(runRoot, "cache", "playwright");
+  const inheritedPath =
+    process.env["PATH"]?.trim() || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  const pythonVenvBin = "/opt/gemastik-ephemeral/venv/bin";
+  const suitePath =
+    process.platform === "linux" &&
+    existsSync(pythonVenvBin) &&
+    !inheritedPath.split(":").includes(pythonVenvBin)
+      ? `${pythonVenvBin}:${inheritedPath}`
+      : inheritedPath;
   const env: Record<string, string> = {
-    PATH: process.env["PATH"] ?? "",
+    PATH: suitePath,
     ...extraEnv,
     HOME: homeDir,
     TMPDIR: tmpDir,
