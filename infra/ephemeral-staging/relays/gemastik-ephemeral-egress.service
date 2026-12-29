@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 /opt/gemastik-ephemeral/relays/egress-relay.py --socket-path /run/gemastik-ephemeral/egress.sock --tap-name gemjittap0 --dns 1.1.1.1,8.8.8.8
-Restart=on-failure
+Restart=always
 RestartSec=1
 RuntimeDirectory=gemastik-ephemeral
 RuntimeDirectoryMode=0750
