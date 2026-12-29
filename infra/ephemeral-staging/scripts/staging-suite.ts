@@ -47,6 +47,7 @@ const TRUSTED_CONTROLLER_FILES = [
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
+let diagnosticRunRoot: string | null = null;
 
 interface ListRunOptions {
   cwd: string;
@@ -1116,6 +1117,7 @@ export function verifyE2eReport(
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const runRoot = resolve(requireArg(args, "run-root"));
+  diagnosticRunRoot = runRoot;
   const candidateDir = resolve(requireArg(args, "candidate-dir"));
   const controllerRoot = resolve(requireArg(args, "controller-root"));
   const output = resolve(requireArg(args, "output"));
@@ -1533,7 +1535,16 @@ async function main(): Promise<void> {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[staging-suite] suite staging gagal: ${message}`);
+    if (diagnosticRunRoot) {
+      try {
+        const logsDir = join(diagnosticRunRoot, "logs");
+        mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(logsDir, "staging-suite-error.log"), `${message}\n`, { mode: 0o600 });
+      } catch {
+        void 0;
+      }
+    }
+    console.error("[staging-suite] suite staging gagal");
     process.exitCode = 1;
   });
 }

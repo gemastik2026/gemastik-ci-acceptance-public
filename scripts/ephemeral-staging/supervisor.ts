@@ -1228,11 +1228,19 @@ export function runTrustedStagingSuite(options: TrustedStagingSuiteOptions): Sup
   );
   if (result.error || result.status !== 0) {
     const combinedOutput = [result.stdout, result.stderr].join("\n").trim();
+    let diagnosticDetail = "";
+    try {
+      const detailFile = path.join(runRoot, "logs", "staging-suite-error.log");
+      if (existsSync(detailFile)) diagnosticDetail = readFileSync(detailFile, "utf8").trim();
+    } catch {
+      void 0;
+    }
+    const detail = [combinedOutput, diagnosticDetail].filter(Boolean).join("\n");
     return {
       checks: [{ name: "staging-suite", result: "failure" }],
       error: sanitizeDiagnosticText(
         result.error ??
-          `suite staging gagal (kode ${String(result.status ?? "unknown")}): ${combinedOutput}`,
+          `suite staging gagal (kode ${String(result.status ?? "unknown")}): ${detail}`,
       ),
     };
   }
