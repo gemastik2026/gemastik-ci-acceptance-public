@@ -13,6 +13,7 @@ import {
   readlinkSync,
   rmdirSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -79,6 +80,7 @@ export const HOST_WORKER_RESULT_SCHEMA_VERSION = 1;
 export const HOST_WORKER_SUITE_TIMEOUT_MS = 160 * 60 * 1000;
 export const HOST_MIN_GPU_FREE_MEMORY_MIB = 1024;
 export const RUNTIME_GID_ENV = "GEMASTIK_RUNTIME_GID";
+export const RUNTIME_UID_ENV = "GEMASTIK_RUNTIME_UID";
 export const HOST_WORKER_RESULT_FILE = "worker-result.json";
 export const HOST_WORKER_STAGING_SUITE_RESULT_FILE = "staging-suite-result.json";
 export const HOST_WORKER_LOG_FILE = "worker.log";
@@ -738,15 +740,20 @@ export function prepareRootlessRuntimeAccess(options: {
   stateRunDir: string;
   candidateDir: string;
   runRoot: string;
+  runtimeUid: number;
   runtimeGid: number;
   runKey: string;
 }): void {
+  if (!Number.isSafeInteger(options.runtimeUid) || options.runtimeUid <= 0) {
+    throw new BrokerError("UID runtime rootless tidak valid");
+  }
   if (!Number.isSafeInteger(options.runtimeGid) || options.runtimeGid <= 0) {
     throw new BrokerError("GID runtime rootless tidak valid");
   }
   if (process.platform !== "linux") {
     throw new BrokerError("Penyiapan akses runtime rootless hanya didukung Linux");
   }
+  const uid = options.runtimeUid;
   const gid = options.runtimeGid;
   chownSync(options.stateRunDir, -1, gid);
   chmodSync(options.stateRunDir, (lstatSync(options.stateRunDir).mode & 0o777) | 0o010);
@@ -782,7 +789,7 @@ export function prepareRootlessRuntimeAccess(options: {
     while (current.startsWith(`${aiPlaneHome}${path.sep}`)) {
       const stat = lstatSync(current);
       if (stat.isDirectory()) {
-        chownSync(current, -1, gid);
+        chownSync(current, uid, gid);
         if (current === bindRoot) {
           chmodSync(current, 0o777);
         } else {
@@ -955,6 +962,29 @@ function runtimeGidFromEnv(env: NodeJS.ProcessEnv): number | null {
     throw new BrokerError(`${RUNTIME_GID_ENV} wajib bilangan bulat positif`);
   }
   return Number(raw.trim());
+}
+
+function runtimeUidFromEnv(env: NodeJS.ProcessEnv): number | null {
+  const raw = env[RUNTIME_UID_ENV];
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    if (!/^[1-9][0-9]*$/.test(raw.trim())) {
+      throw new BrokerError(`${RUNTIME_UID_ENV} wajib bilangan bulat positif`);
+    }
+    return Number(raw.trim());
+  }
+  const dockerHost = env["DOCKER_HOST"];
+  if (typeof dockerHost === "string" && dockerHost.startsWith("unix:///")) {
+    const match = /^unix:\/\/\/run\/user\/([1-9][0-9]*)\/docker\.sock$/.exec(dockerHost);
+    if (match?.[1]) return Number(match[1]);
+    try {
+      const socketPath = dockerHost.slice("unix://".length);
+      const uid = statSync(socketPath).uid;
+      if (Number.isSafeInteger(uid) && uid > 0) return uid;
+    } catch {
+      void 0;
+    }
+  }
+  return null;
 }
 
 export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
@@ -1359,6 +1389,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
         stateRunDir: paths.runDir,
         candidateDir: paths.candidateStageDir,
         runRoot: provisioned.paths.runRoot,
+        runtimeUid: runtimeUidFromEnv(options.env) ?? runtimeGid,
         runtimeGid,
         runKey,
       });

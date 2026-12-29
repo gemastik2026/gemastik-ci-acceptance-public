@@ -1699,14 +1699,17 @@ void test("Akses runtime rootless membuka kandidat dan bind mount tanpa membuka 
     writeFileSync(path.join(candidateDir, "source.ts"), "export const nilai = 1;\n", {
       mode: 0o600,
     });
+    const uid = process.getuid?.() ?? gid;
     prepareRootlessRuntimeAccess({
       stateRunDir,
       candidateDir,
       runRoot,
+      runtimeUid: uid,
       runtimeGid: gid,
       runKey: RUN_KEY,
     });
     assert.equal(lstatSync(stateRunDir).gid, gid);
+    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "ollama")).uid, uid);
     assert.equal(lstatSync(stateRunDir).mode & 0o010, 0o010);
     assert.equal(lstatSync(path.join(stateRunDir, "inventory.json")).mode & 0o040, 0);
     assert.equal(lstatSync(path.join(candidateDir, "source.ts")).gid, gid);
