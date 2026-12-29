@@ -1,12 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   assertRootlessDockerInfo,
   assertSuiteScriptInsideController,
   buildComposeImageOverrideYaml,
   buildE2eEnvironment,
+  prepareTrustedMirrorDependencies,
   validateStagingComposeConfig,
   validateSuiteExecutionContext,
   validateTrustedControllerLayout,
@@ -491,6 +500,157 @@ void test("validasi compose suite menolak socket host, privileged, dan mount pro
     }, /produksi/);
   } finally {
     cleanupDir(runRoot);
+  }
+});
+
+function writeJsonFile(file: string, value: unknown): void {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+function packageVersion(file: string): unknown {
+  const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+  return typeof parsed === "object" && parsed !== null && "version" in parsed
+    ? parsed.version
+    : null;
+}
+
+function mirrorDependencyFixture(root: string): {
+  controllerRoot: string;
+  mirrorRoot: string;
+  writeControllerLock: () => void;
+} {
+  const controllerRoot = join(root, "controller");
+  const mirrorRoot = join(root, "mirror");
+  const directoryLink = process.platform === "win32" ? "junction" : "dir";
+  writeJsonFile(join(controllerRoot, "package.json"), {
+    name: "fixture-root",
+    private: true,
+    workspaces: ["packages/a", "systems/x/mcp"],
+  });
+  writeJsonFile(join(controllerRoot, "node_modules", "ajv", "package.json"), {
+    name: "ajv",
+    version: "6.15.1",
+  });
+  writeJsonFile(join(controllerRoot, "packages", "a", "package.json"), {
+    name: "@gemastik/a",
+    version: "0.1.0",
+  });
+  writeJsonFile(join(controllerRoot, "systems", "x", "mcp", "package.json"), {
+    name: "@gemastik/mcp",
+    version: "0.1.0",
+  });
+  writeJsonFile(
+    join(controllerRoot, "systems", "x", "mcp", "node_modules", "ajv", "package.json"),
+    { name: "ajv", version: "8.20.0" },
+  );
+  const controllerScope = join(controllerRoot, "node_modules", "@gemastik");
+  mkdirSync(controllerScope, { recursive: true });
+  symlinkSync(join(controllerRoot, "packages", "a"), join(controllerScope, "a"), directoryLink);
+  symlinkSync(
+    join(controllerRoot, "systems", "x", "mcp"),
+    join(controllerScope, "mcp"),
+    directoryLink,
+  );
+  writeJsonFile(join(mirrorRoot, "packages", "a", "package.json"), {
+    name: "@gemastik/a",
+    version: "0.2.0",
+  });
+  writeJsonFile(join(mirrorRoot, "systems", "x", "mcp", "package.json"), {
+    name: "@gemastik/mcp",
+    version: "0.2.0",
+  });
+  const writeControllerLock = (): void => {
+    writeJsonFile(join(controllerRoot, "package-lock.json"), {
+      name: "fixture-root",
+      lockfileVersion: 3,
+      packages: {
+        "": { name: "fixture-root", workspaces: ["packages/a", "systems/x/mcp"] },
+        "node_modules/ajv": { version: "6.15.1" },
+        "node_modules/@gemastik/a": { resolved: "packages/a", link: true },
+        "node_modules/@gemastik/mcp": { resolved: "systems/x/mcp", link: true },
+        "systems/x/mcp/node_modules/ajv": { version: "8.20.0" },
+      },
+    });
+  };
+  writeControllerLock();
+  return { controllerRoot, mirrorRoot, writeControllerLock };
+}
+
+void test("mirror kandidat memakai dependency M dan workspace link kandidat S", () => {
+  const root = tempDir("gemastik-mirror-deps-");
+  try {
+    const { controllerRoot, mirrorRoot } = mirrorDependencyFixture(root);
+    prepareTrustedMirrorDependencies({ controllerRoot, mirrorRoot });
+    assert.equal(
+      realpathSync(join(mirrorRoot, "node_modules", "ajv")),
+      realpathSync(join(controllerRoot, "node_modules", "ajv")),
+    );
+    assert.equal(packageVersion(join(mirrorRoot, "node_modules", "ajv", "package.json")), "6.15.1");
+    assert.equal(
+      realpathSync(join(mirrorRoot, "systems", "x", "mcp", "node_modules", "ajv")),
+      realpathSync(join(controllerRoot, "systems", "x", "mcp", "node_modules", "ajv")),
+    );
+    assert.equal(
+      packageVersion(
+        join(mirrorRoot, "systems", "x", "mcp", "node_modules", "ajv", "package.json"),
+      ),
+      "8.20.0",
+    );
+    assert.equal(
+      realpathSync(join(mirrorRoot, "node_modules", "@gemastik", "mcp")),
+      realpathSync(join(mirrorRoot, "systems", "x", "mcp")),
+    );
+    assert.equal(
+      realpathSync(join(controllerRoot, "node_modules", "@gemastik", "mcp")),
+      realpathSync(join(controllerRoot, "systems", "x", "mcp")),
+    );
+    assert.ok(existsSync(join(mirrorRoot, "packages", "a", "package.json")));
+  } finally {
+    cleanupDir(root);
+  }
+});
+
+void test("mirror kandidat gagal tertutup saat dependency pengendali tidak lengkap atau berbeda", () => {
+  const root = tempDir("gemastik-mirror-deps-invalid-");
+  try {
+    const mismatch = mirrorDependencyFixture(join(root, "mismatch"));
+    writeJsonFile(
+      join(mismatch.controllerRoot, "systems", "x", "mcp", "node_modules", "ajv", "package.json"),
+      { name: "ajv", version: "8.19.0" },
+    );
+    assert.throws(() => {
+      prepareTrustedMirrorDependencies({
+        controllerRoot: mismatch.controllerRoot,
+        mirrorRoot: mismatch.mirrorRoot,
+      });
+    }, /systems\/x\/mcp\/node_modules\/ajv versi 8\.19\.0 bukan 8\.20\.0/);
+
+    const missing = mirrorDependencyFixture(join(root, "missing"));
+    rmSync(join(missing.controllerRoot, "systems", "x", "mcp", "node_modules"), {
+      recursive: true,
+      force: true,
+    });
+    assert.throws(() => {
+      prepareTrustedMirrorDependencies({
+        controllerRoot: missing.controllerRoot,
+        mirrorRoot: missing.mirrorRoot,
+      });
+    }, /tidak terpasang/);
+
+    const absentWorkspace = mirrorDependencyFixture(join(root, "absent"));
+    rmSync(join(absentWorkspace.mirrorRoot, "systems", "x", "mcp"), {
+      recursive: true,
+      force: true,
+    });
+    assert.throws(() => {
+      prepareTrustedMirrorDependencies({
+        controllerRoot: absentWorkspace.controllerRoot,
+        mirrorRoot: absentWorkspace.mirrorRoot,
+      });
+    }, /Workspace kandidat untuk node_modules\/@gemastik\/mcp tidak ditemukan/);
+  } finally {
+    cleanupDir(root);
   }
 });
 
