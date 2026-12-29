@@ -1187,7 +1187,7 @@ export function generateStagingOverrides(options: {
         `      - "/usr/src/app/systems/platform/web/.next/cache:size=128m,mode=1777"`,
       );
     }
-    if (serviceName === "firecrawl-playwright") {
+    if (serviceName === "firecrawl-api" || serviceName === "firecrawl-playwright") {
       overrideLines.push(`    environment:`, `      ALLOW_LOCAL_WEBHOOKS: "true"`);
     }
     if (serviceName === "lightrag-postgres" || serviceName === "lightrag-adapter") {
