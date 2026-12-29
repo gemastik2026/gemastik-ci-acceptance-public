@@ -1,12 +1,15 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   closeSync,
   constants,
   cpSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -723,6 +726,22 @@ function startStagingCompose(options: {
   return plan;
 }
 
+function grantMirrorReadAccess(root: string): void {
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) continue;
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) continue;
+    if (stat.isDirectory()) {
+      chmodSync(current, (stat.mode & 0o777) | 0o055);
+      for (const entry of readdirSync(current)) stack.push(join(current, entry));
+    } else if (stat.isFile()) {
+      chmodSync(current, (stat.mode & 0o777) | 0o044);
+    }
+  }
+}
+
 function prepareCandidateMirror(options: {
   candidateDir: string;
   candidateSha: string;
@@ -753,6 +772,7 @@ function prepareCandidateMirror(options: {
   const mirrorE2e = join(mirrorRoot, "e2e");
   if (existsSync(mirrorE2e)) rmSync(mirrorE2e, { recursive: true, force: true });
   cpSync(trustedE2eDir, mirrorE2e, { recursive: true, dereference: true });
+  grantMirrorReadAccess(mirrorRoot);
   const mirrorNodeModules = join(mirrorRoot, "node_modules");
   const controllerModules = join(options.controllerRoot, "node_modules");
   const candidateModules = join(options.candidateDir, "node_modules");

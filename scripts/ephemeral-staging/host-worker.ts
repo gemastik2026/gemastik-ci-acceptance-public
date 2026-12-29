@@ -749,6 +749,19 @@ export function prepareRootlessRuntimeAccess(options: {
   grantGroupReadAccess(options.candidateDir, gid);
   chownSync(options.runRoot, -1, gid);
   chmodSync(options.runRoot, (lstatSync(options.runRoot).mode & 0o777) | 0o050);
+  for (const shared of ["cache", "tmp", "deps"]) {
+    const directory = path.join(options.runRoot, shared);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    chownSync(directory, -1, gid);
+    chmodSync(directory, (lstatSync(directory).mode & 0o777) | 0o050);
+  }
+  const cacheOverlay = path.join(options.runRoot, "cache-overlay");
+  const buildCacheDir = path.join(cacheOverlay, "build");
+  for (const directory of [cacheOverlay, buildCacheDir]) {
+    mkdirSync(directory, { recursive: true, mode: 0o770 });
+    chownSync(directory, -1, gid);
+    chmodSync(directory, 0o770);
+  }
   const aiPlaneHome = path.join(options.runRoot, "ai-plane-home");
   const prefix = options.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   const bindRoots = [
