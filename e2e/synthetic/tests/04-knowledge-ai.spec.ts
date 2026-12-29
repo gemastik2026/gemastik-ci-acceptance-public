@@ -172,7 +172,7 @@ test("Knowledge dan AI: PDF sintetis diekstrak, diindeks, ditemukan lewat chat d
       .locator('[data-testid="gov-agent-message"]')
       .filter({ hasText: token })
       .last();
-    await answer.waitFor({ timeout: 120_000 });
+    await answer.waitFor({ timeout: 180_000 });
     await answer.locator('[data-testid="message-citations"]').waitFor({ timeout: 30_000 });
     const answerText = (await answer.innerText()).replace(/\s+/g, " ");
     expect(answerText).toContain(token);

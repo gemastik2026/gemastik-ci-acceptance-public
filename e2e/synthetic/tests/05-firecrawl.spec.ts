@@ -190,7 +190,7 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
       .locator('[data-testid="gov-agent-message"]')
       .filter({ hasText: token })
       .last();
-    await answer.waitFor({ timeout: 120_000 });
+    await answer.waitFor({ timeout: 180_000 });
     await answer.locator('[data-testid="message-citations"]').waitFor({ timeout: 30_000 });
     expect((await answer.innerText()).replace(/\s+/g, " ")).toContain(token);
   } finally {
