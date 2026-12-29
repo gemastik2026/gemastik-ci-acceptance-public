@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createSocket } from "node:dgram";
 import { createServer } from "node:http";
 import {
   chmodSync,
@@ -358,25 +359,30 @@ function loopbackServiceUrl(
   return `http://127.0.0.1:${String(port)}${pathname}`;
 }
 
-function resolveStagingHostIp(env: NodeJS.ProcessEnv): string {
-  const result = spawnSync("ip", ["-4", "route", "get", "1.1.1.1"], {
-    encoding: "utf8",
-    env,
-    timeout: 10_000,
+function resolveStagingHostIp(): Promise<string> {
+  return new Promise((resolveIp, rejectIp) => {
+    const socket = createSocket("udp4");
+    const reject = (): void => {
+      socket.close();
+      rejectIp(new Error("Alamat IP host staging tidak dapat ditentukan"));
+    };
+    socket.once("error", reject);
+    socket.connect(53, "1.1.1.1", () => {
+      const ip = socket.address().address;
+      socket.close();
+      const octets = ip.split(".").map(Number);
+      if (
+        octets.length !== 4 ||
+        octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255) ||
+        octets[0] === 0 ||
+        octets[0] === 127
+      ) {
+        rejectIp(new Error("Alamat IP host staging tidak dapat ditentukan"));
+        return;
+      }
+      resolveIp(ip);
+    });
   });
-  const match = /\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(result.stdout);
-  const ip = match?.[1] ?? "";
-  const octets = ip.split(".").map(Number);
-  if (
-    result.status !== 0 ||
-    octets.length !== 4 ||
-    octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255) ||
-    octets[0] === 0 ||
-    octets[0] === 127
-  ) {
-    fail("Alamat IP host staging tidak dapat ditentukan");
-  }
-  return ip;
 }
 
 interface StagingControlledPageServer {
@@ -389,13 +395,15 @@ async function startStagingControlledPageServer(
   hostIp: string,
 ): Promise<StagingControlledPageServer> {
   const token = `PUBLIK-SINTETIS-${runKey.toUpperCase()}`;
+  const safeRunKey = runKey.replace(/[^A-Za-z0-9_-]/g, "");
+  const safeToken = token.replace(/[^A-Za-z0-9_-]/g, "");
   const html = [
     '<!doctype html><html lang="id"><head><meta charset="utf-8" />',
-    `<title>Berita Kendali Sintetis ${runKey}</title>`,
-    `<meta name="description" content="Halaman uji terkendali ${token}" />`,
+    "<title>Berita Kendali Sintetis " + safeRunKey + "</title>",
+    '<meta name="description" content="Halaman uji terkendali ' + safeToken + '" />',
     "</head><body><main>",
     "<h1>Berita Kendali Sintetis</h1>",
-    `<p>Penanda halaman: ${token}.</p>`,
+    "<p>Penanda halaman: " + safeToken + ".</p>",
     "<p>Konten ini disajikan oleh server halaman yang dikendalikan tim pengujian.</p>",
     "</main></body></html>",
   ].join("");
@@ -1395,7 +1403,7 @@ async function main(): Promise<void> {
   );
   const controlledPage = await startStagingControlledPageServer(
     runKey,
-    resolveStagingHostIp(baseEnv),
+    await resolveStagingHostIp(),
   );
   try {
     e2eEnv["E2E_CONTROLLED_PAGE_URL"] = controlledPage.url;
