@@ -926,7 +926,9 @@ export async function allocateStagingLoopbackPorts(): Promise<Record<string, num
       servers.map(
         ({ server }) =>
           new Promise<void>((resolve) => {
-            server.close(() => resolve());
+            server.close(() => {
+              resolve();
+            });
           }),
       ),
     );
