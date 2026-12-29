@@ -537,6 +537,66 @@ jobs:
           printf '{"schemaVersion":1,"action":"wait-for-status","repository":"%s","repositoryId":%s,"runId":%s,"runAttempt":%s,"runKey":"%s","jobId":%s,"runnerId":%s,"runnerLabel":"%s","candidateSha":"%s","expectedMainSha":"%s","correlationId":"%s","mode":"%s","promotionEnabled":%s}\n' \
             "$REPOSITORY" "$REPOSITORY_ID" "$RUN_ID" "$RUN_ATTEMPT" "$RUN_KEY" "$STAGING_JOB_ID" "$RUNNER_ID" "$RUNNER_LABEL" "$CANDIDATE_SHA" "$EXPECTED_MAIN_SHA" "$CORRELATION_ID" "$MODE" "$PROMOTION_ENABLED" \
             | timeout 175m "$wait_command"
+  recover-provision:
+    name: recover-provision
+    needs: provision
+    if: always() && needs.provision.result == 'failure' && needs.provision.outputs.run_key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: staging-supervisor
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Validasi checkout trusted M
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TRUSTED_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.24.0"
+      - name: Buat token pembersih runner
+        id: recovery_registrar
+        if: needs.provision.outputs.runner_id != ''
+        env:
+          JIT_REGISTRAR_APP_ID: ${{ vars.JIT_REGISTRAR_APP_ID }}
+          JIT_REGISTRAR_INSTALLATION_ID: ${{ vars.JIT_REGISTRAR_INSTALLATION_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.JIT_REGISTRAR_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/github-app-token.ts --app-id "$JIT_REGISTRAR_APP_ID" --installation-id "$JIT_REGISTRAR_INSTALLATION_ID" --repository "$GITHUB_REPOSITORY" --permissions administration=write --github-output "$GITHUB_OUTPUT"
+      - name: Hapus registrasi runner JIT yatim
+        if: needs.provision.outputs.runner_id != '' && steps.recovery_registrar.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.recovery_registrar.outputs.token }}
+          RUNNER_ID: ${{ needs.provision.outputs.runner_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ID" =~ ^[1-9][0-9]*$ ]]
+          verify_runner_removed() {
+            node infra/ephemeral-staging/scripts/jit-runner.ts --command verify-removed --repository "$GITHUB_REPOSITORY" --runner-id "$RUNNER_ID"
+          }
+          if ! verify_runner_removed; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/runners/$RUNNER_ID"
+            verify_runner_removed
+          fi
+      - name: Cabut token pembersih runner
+        if: always() && steps.recovery_registrar.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.recovery_registrar.outputs.token }}
+        run: node infra/ephemeral-staging/scripts/github-app-token.ts --revoke
+      - name: Batalkan run yang masih menunggu runner
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" >/dev/null
   cleanup:
     name: cleanup
     needs:
