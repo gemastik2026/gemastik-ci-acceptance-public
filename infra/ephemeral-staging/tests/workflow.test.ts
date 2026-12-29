@@ -199,7 +199,7 @@ void test("workflow memakai helper metadata run untuk identitas triggering actor
   const count = (content: string) => (content.match(/resolve-triggering-actor\.ts/g) ?? []).length;
   assert.equal(count(workflows.nightly), 1);
   assert.equal(count(workflows.fullValidation), 1);
-  assert.equal(count(workflows.promote), 2);
+  assert.equal(count(workflows.promote), 3);
   assert.match(workflows.nightly, /vars\.CI_NIGHTLY_ACTIVE == 'true'/);
 });
 

@@ -168,6 +168,10 @@ void test("Workflow root nightly memanggil full validation, ephemeral, dan promo
   assert.ok(ephemeral.includes("environment: staging-supervisor"));
   assert.ok(promote.includes("environment: nightly-status"));
   assert.ok(promote.includes("environment: promotion"));
+  assert.ok(promote.includes("publish-failure-status:"));
+  assert.ok(promote.includes("--expected-status-id"));
+  assert.ok(promote.includes("--expected-publisher-user-id"));
+  assert.ok(promote.includes("--run-identity"));
   assert.ok(promote.includes('--hook-dir "$GITHUB_WORKSPACE/infra/ephemeral-staging/hooks"'));
   assert.ok(promote.includes("--finalizer-evidence"));
   assert.ok(promote.includes("--run-evidence"));

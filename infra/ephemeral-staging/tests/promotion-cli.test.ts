@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,9 +29,28 @@ import {
 const script = fileURLToPath(new URL("../scripts/promotion-gate.ts", import.meta.url));
 const hookDir = fileURLToPath(new URL("../hooks", import.meta.url));
 
-void test("CLI promotion-gate memverifikasi bukti satu run lalu mendorong fast-forward lewat hook", () => {
+void test("CLI promotion-gate memverifikasi bukti satu run lalu mendorong fast-forward lewat hook", async () => {
   const root = tempDir("gemastik-promote-");
   const local = initRepo();
+  const server = createServer((request, response) => {
+    assert.match(request.url ?? "", /\/commits\/[0-9a-f]{40}\/statuses\?per_page=100&page=1$/);
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      JSON.stringify([
+        {
+          id: 12345,
+          state: "success",
+          context: "nightly-validation",
+          target_url: `https://github.com/${REPOSITORY}/actions/runs/100/attempts/1`,
+          creator: { id: 4242 },
+        },
+      ]),
+    );
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  if (address === null || typeof address === "string")
+    throw new Error("Port server tes tidak tersedia");
   try {
     const mainSha = commitFile(local, "a.txt", "satu\n");
     git(["checkout", "-q", "-b", "staging"], local);
@@ -94,6 +114,7 @@ void test("CLI promotion-gate memverifikasi bukti satu run lalu mendorong fast-f
       finalizedAt: new Date().toISOString(),
     });
     const runFile = join(root, "run.json");
+    const identityFile = join(root, "identity.json");
     const stagingFile = join(root, "staging.json");
     const cleanupFile = join(root, "cleanup.json");
     const finalizerFile = join(root, "finalizer.json");
@@ -108,54 +129,97 @@ void test("CLI promotion-gate memverifikasi bukti satu run lalu mendorong fast-f
         }),
       ),
     );
+    writeFileSync(
+      identityFile,
+      JSON.stringify({
+        kind: "run-identity",
+        schemaVersion: 1,
+        repository: REPOSITORY,
+        repositoryId: REPOSITORY_ID,
+        runId: 100,
+        runAttempt: 1,
+        mainSha,
+        candidateSha,
+        correlationId: CORRELATION,
+        mode: "warm",
+        shouldRun: true,
+        promotionEnabled: true,
+      }),
+    );
     writeFileSync(stagingFile, JSON.stringify(stagingEvidence));
     writeFileSync(cleanupFile, JSON.stringify(cleanupPayload));
     writeFileSync(finalizerFile, JSON.stringify(finalizer));
     chmodSync(join(hookDir, "pre-push"), 0o755);
-    const result = spawnSync(
-      process.execPath,
-      [
-        script,
-        "--bare-repo",
-        bare,
-        "--repository",
-        REPOSITORY,
-        "--repository-id",
-        String(REPOSITORY_ID),
-        "--run-id",
-        "100",
-        "--run-attempt",
-        "1",
-        "--expected-main-sha",
-        mainSha,
-        "--candidate-sha",
-        candidateSha,
-        "--correlation-id",
-        CORRELATION,
-        "--promotion-enabled",
-        "true",
-        "--mode",
-        "warm",
-        "--run-evidence",
-        runFile,
-        "--staging-evidence",
-        stagingFile,
-        "--cleanup-evidence",
-        cleanupFile,
-        "--finalizer-evidence",
-        finalizerFile,
-        "--execute-push",
-        "true",
-        "--push-remote",
-        "origin",
-        "--hook-dir",
-        hookDir,
-        "--output",
-        outputFile,
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, EVIDENCE_HMAC_SECRET: secret },
+    const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
+      (resolveRun) => {
+        const child = spawn(
+          process.execPath,
+          [
+            script,
+            "--bare-repo",
+            bare,
+            "--repository",
+            REPOSITORY,
+            "--repository-id",
+            String(REPOSITORY_ID),
+            "--run-id",
+            "100",
+            "--run-attempt",
+            "1",
+            "--expected-main-sha",
+            mainSha,
+            "--candidate-sha",
+            candidateSha,
+            "--correlation-id",
+            CORRELATION,
+            "--promotion-enabled",
+            "true",
+            "--mode",
+            "warm",
+            "--run-identity",
+            identityFile,
+            "--run-evidence",
+            runFile,
+            "--staging-evidence",
+            stagingFile,
+            "--cleanup-evidence",
+            cleanupFile,
+            "--finalizer-evidence",
+            finalizerFile,
+            "--expected-status-id",
+            "12345",
+            "--expected-publisher-user-id",
+            "4242",
+            "--api-url",
+            `http://127.0.0.1:${String(address.port)}`,
+            "--execute-push",
+            "true",
+            "--push-remote",
+            "origin",
+            "--hook-dir",
+            hookDir,
+            "--output",
+            outputFile,
+          ],
+          {
+            env: {
+              ...process.env,
+              EVIDENCE_HMAC_SECRET: secret,
+              GH_TOKEN: "test-token",
+            },
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.on("close", (status) => {
+          resolveRun({ status, stdout, stderr });
+        });
       },
     );
     assert.equal(result.status, 0, result.stderr);
@@ -168,6 +232,11 @@ void test("CLI promotion-gate memverifikasi bukti satu run lalu mendorong fast-f
     assert.equal(output["runnerId"], RUNNER_ID);
     assert.equal(git(["rev-parse", "refs/heads/main"], remote), candidateSha);
   } finally {
+    await new Promise<void>((resolveClose) => {
+      server.close(() => {
+        resolveClose();
+      });
+    });
     cleanupDir(root);
     cleanupDir(local);
   }

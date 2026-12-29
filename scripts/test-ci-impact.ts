@@ -275,15 +275,19 @@ void test("Perubahan target base PR menjalankan validasi penuh dan status PR tet
   const workflow = (file: string): string =>
     readFileSync(path.join(import.meta.dirname, "../.github/workflows", file), "utf8");
   const pr = workflow("pr.yml");
-  assert.match(pr, /on:\n {2}pull_request:\n {4}branches:\n {6}- staging\n {4}types:/);
+  assert.match(pr, /on:\n {2}pull_request:\n {4}branches:\n {6}- staging\n {6}- main\n {4}types:/);
   assert.ok(pr.includes("      - edited\n"));
   assert.ok(pr.includes("github.event.changes.base != null"));
   assert.ok(pr.includes("if: always()"));
   assert.ok(pr.includes("  pr-validation:\n"));
   assert.ok(pr.includes("node scripts/ci/verify-required-jobs.ts --require-security"));
+  assert.ok(pr.includes("Tolak PR main tanpa pengecualian pemasangan"));
+  assert.ok(pr.includes("CI_INSTALL_HEAD_SHA"));
   const reject = workflow("reject-main-pr.yml");
   assert.match(reject, /branches: \[main\]/);
   assert.ok(reject.includes("exit 1"));
+  assert.ok(reject.includes("CI_INSTALL_HEAD_SHA"));
+  assert.ok(reject.includes("CI_INSTALL_BASE_SHA"));
   const trusted = workflow("trusted-quality.yml");
   const workflowRunBlock = trusted.slice(
     trusted.indexOf("  workflow_run:\n"),

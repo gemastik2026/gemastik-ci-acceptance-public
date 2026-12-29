@@ -43,6 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: nightly-status
+    outputs:
+      status_id: ${{ steps.publish_status.outputs.status_id }}
     permissions:
       actions: read # izin: metadata-run
       contents: read
@@ -197,6 +199,7 @@ jobs:
             --mode "$MODE" \
             --repository "$GITHUB_REPOSITORY" \
             --repository-id "$REPOSITORY_ID" \
+            --run-identity evidence/identity/run-identity.json \
             --run-evidence "$RUNNER_TEMP/run-jobs-evidence.json" \
             --staging-evidence evidence/staging/staging-evidence.json \
             --cleanup-evidence evidence/cleanup/cleanup-evidence.json \
@@ -212,12 +215,13 @@ jobs:
           set -euo pipefail
           node infra/ephemeral-staging/scripts/github-app-token.ts --app-id "$STATUS_PUBLISHER_APP_ID" --installation-id "$STATUS_PUBLISHER_INSTALLATION_ID" --repository "$GITHUB_REPOSITORY" --permissions statuses=write --github-output "$GITHUB_OUTPUT"
       - name: Publikasikan status kandidat
+        id: publish_status
         env:
           GH_TOKEN: ${{ steps.status_token.outputs.token }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
         run: |
           set -euo pipefail
-          node infra/ephemeral-staging/scripts/post-status.ts --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" --state success --context nightly-validation --description "Validasi staging, build, E2E, dan cleanup lulus" --target-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          node infra/ephemeral-staging/scripts/post-status.ts --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" --state success --context nightly-validation --description "Validasi staging, build, E2E, dan cleanup lulus" --target-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" --github-output "$GITHUB_OUTPUT"
       - name: Cabut token penerbit status
         if: always() && steps.status_token.outputs.token != ''
         env:
@@ -240,6 +244,7 @@ jobs:
     permissions:
       actions: read # izin: metadata-run
       contents: read
+      statuses: read # izin: verifikasi-status
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -382,12 +387,15 @@ jobs:
           node infra/ephemeral-staging/scripts/github-app-token.ts --app-id "$PROMOTION_APP_ID" --installation-id "$PROMOTION_INSTALLATION_ID" --repository "$GITHUB_REPOSITORY" --permissions contents=write,workflows=write --github-output "$GITHUB_OUTPUT"
       - name: Fast-forward main dengan gate dan hook pre-push tepercaya
         env:
+          GH_TOKEN: ${{ github.token }}
           PROMOTION_TOKEN: ${{ steps.promotion_token.outputs.token }}
           REPOSITORY_ID: ${{ github.repository_id }}
           EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           CORRELATION_ID: ${{ inputs.correlation_id }}
           MODE: ${{ inputs.mode }}
+          EXPECTED_STATUS_ID: ${{ needs.publish-status.outputs.status_id }}
+          EXPECTED_PUBLISHER_USER_ID: ${{ vars.CI_STATUS_PUBLISHER_USER_ID }}
         run: |
           set -euo pipefail
           chmod +x infra/ephemeral-staging/hooks/pre-push
@@ -395,6 +403,7 @@ jobs:
           chmod 700 "$RUNNER_TEMP/askpass.sh"
           export GIT_ASKPASS="$RUNNER_TEMP/askpass.sh"
           export GIT_TERMINAL_PROMPT=0
+          git -C "$RUNNER_TEMP/promotion.git" fetch --no-tags origin refs/heads/main:refs/heads/main refs/heads/staging:refs/heads/staging
           node infra/ephemeral-staging/scripts/promotion-gate.ts \
             --bare-repo "$RUNNER_TEMP/promotion.git" \
             --expected-main-sha "$EXPECTED_MAIN_SHA" \
@@ -406,37 +415,17 @@ jobs:
             --mode "$MODE" \
             --repository "$GITHUB_REPOSITORY" \
             --repository-id "$REPOSITORY_ID" \
+            --run-identity evidence/identity/run-identity.json \
             --run-evidence "$RUNNER_TEMP/run-jobs-evidence.json" \
             --staging-evidence evidence/staging/staging-evidence.json \
             --cleanup-evidence evidence/cleanup/cleanup-evidence.json \
             --finalizer-evidence evidence/finalizer/finalizer-evidence.json \
+            --expected-status-id "$EXPECTED_STATUS_ID" \
+            --expected-publisher-user-id "$EXPECTED_PUBLISHER_USER_ID" \
             --execute-push true \
             --push-remote origin \
             --hook-dir "$GITHUB_WORKSPACE/infra/ephemeral-staging/hooks" \
             --output "$RUNNER_TEMP/promotion-result.json"
-      - name: Buat token status kegagalan push
-        id: failure_status_token
-        if: failure()
-        env:
-          STATUS_PUBLISHER_APP_ID: ${{ vars.STATUS_PUBLISHER_APP_ID }}
-          STATUS_PUBLISHER_INSTALLATION_ID: ${{ vars.STATUS_PUBLISHER_INSTALLATION_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.STATUS_PUBLISHER_APP_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          node infra/ephemeral-staging/scripts/github-app-token.ts --app-id "$STATUS_PUBLISHER_APP_ID" --installation-id "$STATUS_PUBLISHER_INSTALLATION_ID" --repository "$GITHUB_REPOSITORY" --permissions statuses=write --github-output "$GITHUB_OUTPUT"
-      - name: Tandai kegagalan push pada kandidat
-        if: failure() && steps.failure_status_token.outputs.token != ''
-        env:
-          GH_TOKEN: ${{ steps.failure_status_token.outputs.token }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-        run: |
-          set -euo pipefail
-          node infra/ephemeral-staging/scripts/post-status.ts --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" --state failure --context nightly-validation --description "Fast-forward main ditolak atau konflik" --target-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-      - name: Cabut token status kegagalan
-        if: always() && steps.failure_status_token.outputs.token != ''
-        env:
-          GH_TOKEN: ${{ steps.failure_status_token.outputs.token }}
-        run: node infra/ephemeral-staging/scripts/github-app-token.ts --revoke
       - name: Cabut token App promosi
         if: always() && steps.promotion_token.outputs.token != ''
         env:
@@ -452,3 +441,142 @@ jobs:
             ${{ runner.temp }}/promotion-result.json
           retention-days: 30
           if-no-files-found: warn
+  publish-failure-status:
+    name: publish-failure-status
+    needs:
+      - publish-status
+      - promote
+    if: >-
+      always() &&
+      needs.publish-status.result == 'success' &&
+      needs.promote.result == 'failure' &&
+      vars.CI_PROMOTION_ACTIVE == 'true' &&
+      inputs.promotion_enabled == true &&
+      github.ref == 'refs/heads/main' &&
+      github.ref_protected == true &&
+      (github.repository == 'gemastik2026/gemastik' ||
+      github.repository == 'gemastik2026/gemastik-ci-acceptance-public') &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: nightly-status
+    permissions:
+      actions: read # izin: metadata-run
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Validasi checkout trusted M
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$TRUSTED_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22.24.0"
+      - name: Ambil identitas triggering actor dari metadata run
+        id: triggering_actor
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EXPECTED_TRIGGERING_ACTOR_LOGIN: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/resolve-triggering-actor.ts \
+            --repository "$REPOSITORY" \
+            --repository-id "$REPOSITORY_ID" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-login "$EXPECTED_TRIGGERING_ACTOR_LOGIN" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Validasi konteks dan input penerbit kegagalan
+        env:
+          TRUSTED_SHA: ${{ github.sha }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          EXPECTED_MAIN_SHA: ${{ inputs.expected_main_sha }}
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+          MODE: ${{ inputs.mode }}
+          PROMOTION_ENABLED: ${{ inputs.promotion_enabled }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EXPECTED_REPOSITORY: ${{ vars.CI_REPOSITORY }}
+          EXPECTED_REPOSITORY_ID: ${{ vars.CI_REPOSITORY_ID }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REPOSITORY: ${{ github.event.repository.full_name }}
+          ACTOR_ID: ${{ github.actor_id }}
+          ACTOR_LOGIN: ${{ github.actor }}
+          TRIGGERING_ACTOR_ID: ${{ steps.triggering_actor.outputs.triggering_actor_id }}
+          TRIGGERING_ACTOR_LOGIN: ${{ steps.triggering_actor.outputs.triggering_actor_login }}
+          ALLOWED_ACTOR_IDS: ${{ vars.CI_ALLOWED_ACTOR_IDS }}
+          ALLOWED_ACTOR_LOGINS: ${{ vars.CI_ALLOWED_ACTOR_LOGINS }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/validate-inputs.ts \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --expected-main-sha "$EXPECTED_MAIN_SHA" \
+            --correlation-id "$CORRELATION_ID" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --mode "$MODE" \
+            --promotion-enabled "$PROMOTION_ENABLED" \
+            --repository "$REPOSITORY" \
+            --repository-id "$REPOSITORY_ID" \
+            --expected-repository "$EXPECTED_REPOSITORY" \
+            --expected-repository-id "$EXPECTED_REPOSITORY_ID" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --ref "$REF" \
+            --ref-protected "$REF_PROTECTED" \
+            --ref-type "$REF_TYPE" \
+            --event "$EVENT_NAME" \
+            --sha "$TRUSTED_SHA" \
+            --expected-sha "$EXPECTED_MAIN_SHA" \
+            --head-repository "$HEAD_REPOSITORY" \
+            --actor-id "$ACTOR_ID" \
+            --actor-login "$ACTOR_LOGIN" \
+            --triggering-actor-id "$TRIGGERING_ACTOR_ID" \
+            --triggering-actor-login "$TRIGGERING_ACTOR_LOGIN" \
+            --allowed-actor-ids "$ALLOWED_ACTOR_IDS" \
+            --allowed-actor-logins "$ALLOWED_ACTOR_LOGINS"
+      - name: Pastikan main belum maju ke kandidat
+        id: main_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$current" == "$CANDIDATE_SHA" ]]; then
+            echo "already_promoted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_promoted=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Buat token status kegagalan push
+        id: failure_status_token
+        if: steps.main_check.outputs.already_promoted != 'true'
+        env:
+          STATUS_PUBLISHER_APP_ID: ${{ vars.STATUS_PUBLISHER_APP_ID }}
+          STATUS_PUBLISHER_INSTALLATION_ID: ${{ vars.STATUS_PUBLISHER_INSTALLATION_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.STATUS_PUBLISHER_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/github-app-token.ts --app-id "$STATUS_PUBLISHER_APP_ID" --installation-id "$STATUS_PUBLISHER_INSTALLATION_ID" --repository "$GITHUB_REPOSITORY" --permissions statuses=write --github-output "$GITHUB_OUTPUT"
+      - name: Tandai kegagalan push pada kandidat
+        if: steps.main_check.outputs.already_promoted != 'true' && steps.failure_status_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.failure_status_token.outputs.token }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          node infra/ephemeral-staging/scripts/post-status.ts --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" --state failure --context nightly-validation --description "Fast-forward main ditolak atau konflik" --target-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+      - name: Cabut token status kegagalan
+        if: always() && steps.failure_status_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.failure_status_token.outputs.token }}
+        run: node infra/ephemeral-staging/scripts/github-app-token.ts --revoke

@@ -235,3 +235,4 @@ jobs:
     permissions:
       actions: read # izin: metadata-run
       contents: read
+      statuses: read # izin: verifikasi-status
