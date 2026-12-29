@@ -1148,7 +1148,7 @@ export function generateStagingOverrides(options: {
       `    restart: "no"`,
       `    labels:`,
       `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
-      `    networks:`,
+      `    networks: !override`,
       `      - staging-shared`,
       `    extra_hosts: !override`,
       `      - "${STAGING_OLLAMA_HOST_ALIAS}:${ollamaHostIp}"`,
@@ -1326,6 +1326,19 @@ export function validateComposeConfig(
     }
     if (serviceRaw["network_mode"] === "container") {
       errors.push(`Layanan ${serviceName} tidak boleh berbagi namespace container lain`);
+    }
+    const serviceNetworksRaw = serviceRaw["networks"];
+    const serviceNetworks = isRecord(serviceNetworksRaw)
+      ? Object.keys(serviceNetworksRaw)
+      : isUnknownArray(serviceNetworksRaw)
+        ? serviceNetworksRaw.filter((entry): entry is string => typeof entry === "string")
+        : [];
+    for (const networkName of serviceNetworks) {
+      if (networkName !== "staging-shared") {
+        errors.push(
+          `Layanan ${serviceName} wajib hanya memakai jaringan staging-shared, ditemukan ${networkName}`,
+        );
+      }
     }
     const capAdd = isUnknownArray(serviceRaw["cap_add"]) ? serviceRaw["cap_add"] : [];
     if (capAdd.includes("ALL") || capAdd.includes("SYS_ADMIN")) {

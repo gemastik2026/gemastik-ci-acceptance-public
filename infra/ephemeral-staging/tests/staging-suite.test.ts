@@ -336,12 +336,28 @@ void test("validasi compose suite mewajibkan Ollama host-only tanpa service loka
             "platform-api": {
               environment: { OLLAMA_BASE_URL: "http://ollama:11434" },
               extra_hosts: { "host.docker.internal": "192.0.2.10" },
+              networks: { "staging-shared": null },
             },
           },
         },
         { runRoot, approvedReadOnlyCacheRoots: [] },
       );
     }, /OLLAMA_BASE_URL=http:\/\/host\.docker\.internal:11434/);
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            "platform-api": {
+              environment: { OLLAMA_BASE_URL: "http://host.docker.internal:11434" },
+              extra_hosts: { "host.docker.internal": "192.0.2.10" },
+              networks: { default: null, "staging-shared": null },
+            },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /hanya memakai jaringan staging-shared/);
     assert.throws(() => {
       validateStagingComposeConfig(
         {
@@ -376,10 +392,12 @@ void test("validasi compose suite mewajibkan Ollama host-only tanpa service loka
           "platform-api": {
             environment: { OLLAMA_BASE_URL: "http://host.docker.internal:11434" },
             extra_hosts: { "host.docker.internal": "192.0.2.10" },
+            networks: { "staging-shared": null },
           },
           "lightrag-adapter": {
             environment: { AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434" },
             extra_hosts: ["host.docker.internal=192.0.2.10"],
+            networks: { "staging-shared": null },
           },
         },
       },

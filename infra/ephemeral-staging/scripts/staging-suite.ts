@@ -834,6 +834,19 @@ export function validateStagingComposeConfig(
     if (networkMode === "host" || networkMode === "service:host" || networkMode === "container") {
       errors.push(`Layanan ${serviceName} tidak boleh memakai network_mode ${networkMode}`);
     }
+    const serviceNetworksRaw = serviceRaw["networks"];
+    const serviceNetworks = isRecord(serviceNetworksRaw)
+      ? Object.keys(serviceNetworksRaw)
+      : isUnknownArray(serviceNetworksRaw)
+        ? serviceNetworksRaw.filter((entry): entry is string => typeof entry === "string")
+        : [];
+    for (const networkName of serviceNetworks) {
+      if (networkName !== "staging-shared") {
+        errors.push(
+          `Layanan ${serviceName} wajib hanya memakai jaringan staging-shared, ditemukan ${networkName}`,
+        );
+      }
+    }
     const capAdd = isUnknownArray(serviceRaw["cap_add"]) ? serviceRaw["cap_add"] : [];
     if (capAdd.includes("ALL") || capAdd.includes("SYS_ADMIN")) {
       errors.push(`Layanan ${serviceName} tidak boleh menambah kapabilitas berbahaya`);
@@ -898,6 +911,45 @@ export function validateStagingComposeConfig(
   if (errors.length > 0) fail(errors.join("; "));
 }
 
+function writeComposeFailureDiagnostic(options: {
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  runRoot: string;
+}): void {
+  try {
+    const ps = spawnSync("docker", [...options.args, "ps", "-a", "--format", "json"], {
+      cwd: options.cwd,
+      env: options.env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 15_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const logs = spawnSync("docker", [...options.args, "logs", "--no-color", "--tail", "80"], {
+      cwd: options.cwd,
+      env: options.env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const psText = typeof ps.stdout === "string" ? ps.stdout : "";
+    const logsText = `${typeof logs.stdout === "string" ? logs.stdout : ""}\n${
+      typeof logs.stderr === "string" ? logs.stderr : ""
+    }`;
+    const sanitized = redactOutput(
+      `--- compose ps ---\n${psText}\n--- compose logs ---\n${logsText}`,
+      options.env,
+    ).slice(0, 128 * 1024);
+    const logsDir = join(options.runRoot, "logs");
+    mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(logsDir, "compose-failure.log"), sanitized, { mode: 0o600 });
+  } catch {
+    void 0;
+  }
+}
+
 function startStagingCompose(options: {
   runRoot: string;
   baseEnv: NodeJS.ProcessEnv;
@@ -943,16 +995,26 @@ function startStagingCompose(options: {
       approvedReadOnlyCacheRoots,
       expectedProjectPrefix: component.projectName,
     });
-    run(
-      "docker",
-      [...args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "--remove-orphans"],
-      {
+    try {
+      run(
+        "docker",
+        [...args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "--remove-orphans"],
+        {
+          cwd: plan.repoRoot,
+          env: options.baseEnv,
+          label: `startup compose ${component.component}`,
+          timeoutMs: 900_000,
+        },
+      );
+    } catch (error) {
+      writeComposeFailureDiagnostic({
+        args,
         cwd: plan.repoRoot,
         env: options.baseEnv,
-        label: `startup compose ${component.component}`,
-        timeoutMs: 900_000,
-      },
-    );
+        runRoot: options.runRoot,
+      });
+      throw error;
+    }
   }
   return plan;
 }
@@ -1388,7 +1450,7 @@ async function verifyHostOllama(options: {
       ",input:'staging host ollama probe'});",
     "const chat=await post('/api/chat',{model:" +
       JSON.stringify(chatModel) +
-      ",messages:[{role:'user',content:'Balas satu kata: siap'}],stream:false,options:{num_predict:1,temperature:0}});",
+      ",messages:[{role:'user',content:'Balas satu kata: siap'}],stream:false,think:false,options:{num_predict:8,temperature:0}});",
     "const dims=Array.isArray(embed.embeddings)&&Array.isArray(embed.embeddings[0])?embed.embeddings[0].length:0;",
     "const content=chat&&chat.message&&typeof chat.message.content==='string'?chat.message.content:'';",
     "process.stdout.write(JSON.stringify({version:version.version,modelCount:Array.isArray(tags.models)?tags.models.length:0,embeddingDimensions:dims,chatResponded:content.length>0}));",
