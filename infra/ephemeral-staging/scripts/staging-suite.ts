@@ -1767,7 +1767,7 @@ async function main(): Promise<void> {
       "--sha",
       candidateSha,
       "--cache-backend",
-      mode === "cold" ? "none" : "server",
+      mode === "cold" ? "none" : "buildkit",
       "--metadata-output",
       metadata,
       "--run-id",
@@ -1776,7 +1776,7 @@ async function main(): Promise<void> {
       runAttempt,
     ];
     if (mode !== "cold") {
-      buildArgs.push("--cache-ref", `127.0.0.1:5000/gemastik-build-cache/${slug}`);
+      buildArgs.push("--cache-to", "false");
       buildArgs.push("--cache-dir", cacheDir);
     }
     run(node, buildArgs, { cwd: candidateDir, env: baseEnv, label: `build ${targetId}` });

@@ -2533,6 +2533,17 @@ void test("Opsi backend cache build-image mempertahankan gha dan mendukung serve
       server.cache.metadataPath,
       path.resolve(path.join(quarantine, "platform-api-linux-amd64.build-cache.json")),
     );
+    const noExport = dockerBuildArgs(
+      {
+        ...baseOptions,
+        cacheBackend: "buildkit",
+        cacheTo: "false",
+        cacheDir: quarantine,
+      },
+      matrix,
+    );
+    assert.ok(!noExport.args.includes("--cache-to"));
+    assert.equal(noExport.cache.exportDir, undefined);
   });
   const parsed = parseArgs([
     "--matrix-json",
