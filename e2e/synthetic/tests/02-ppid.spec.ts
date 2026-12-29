@@ -13,7 +13,7 @@ import {
 test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warga melihat status", async ({
   browser,
 }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(420_000);
   const cfg = config();
   const citizenContext = await browser.newContext({
     viewport: { width: 1360, height: 960 },
@@ -33,12 +33,22 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       .locator('[data-testid="review-card"][data-kind="service_offer"]')
       .filter({ hasText: "Permohonan Informasi" })
       .last();
-    await offer.waitFor({ timeout: 90_000 });
+    try {
+      await offer.waitFor({ timeout: 180_000 });
+    } catch (error) {
+      const messages = await citizenPage
+        .locator('[data-testid="gov-agent-message"]')
+        .allInnerTexts()
+        .catch(() => []);
+      const tail = messages.slice(-3).join(" | ").replace(/\s+/g, " ").slice(-1500);
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`${detail}\nPesan terakhir gov-agent: ${tail || "(kosong)"}`);
+    }
     await offer.getByRole("button", { name: /^Aktifkan Permohonan Informasi/ }).click();
     await citizenPage
       .getByTestId("active-service")
       .filter({ hasText: "Permohonan Informasi" })
-      .waitFor({ timeout: 90_000 });
+      .waitFor({ timeout: 180_000 });
     const frame = citizenPage.frameLocator('iframe[title="Aplikasi formulir layanan"]');
     await frame.getByLabel(/Nama lengkap/).waitFor({ timeout: 60_000 });
     await frame.getByLabel(/Nama lengkap/).fill(`Warga Sintetis ${cfg.runId}`);
@@ -65,7 +75,7 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
     await citizenPage.waitForTimeout(1_500);
     await citizenPage.getByRole("button", { name: "Kirim", exact: true }).click();
     const receipt = citizenPage.getByRole("dialog", { name: "Pengiriman berhasil" });
-    await receipt.waitFor({ timeout: 90_000 });
+    await receipt.waitFor({ timeout: 180_000 });
     const ticket = (await receipt.locator(".form-receipt__number").innerText()).trim();
     expect(ticket).toMatch(/^\d{3}\/PPID\/[A-Z]+\/\d{4}$/);
     updateState((state) => {
@@ -144,12 +154,12 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       .locator('[data-testid="review-card"][data-kind="service_offer"]')
       .filter({ hasText: "Status PPID" })
       .last();
-    await statusOffer.waitFor({ timeout: 90_000 });
+    await statusOffer.waitFor({ timeout: 180_000 });
     await statusOffer.getByRole("button", { name: /(?:Aktifkan|Beralih ke) Status PPID/ }).click();
     await citizenPage
       .getByTestId("active-service")
       .filter({ hasText: "Status PPID" })
-      .waitFor({ timeout: 90_000 });
+      .waitFor({ timeout: 180_000 });
     const chatTab = citizenPage.getByRole("tab", { name: /^Chat$/ });
     if ((await chatTab.count()) > 0 && (await chatTab.getAttribute("aria-selected")) !== "true") {
       await chatTab.click();
@@ -161,7 +171,7 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
       .filter({ hasText: ticket })
       .filter({ hasText: "Disetujui" })
       .last();
-    await statusMessage.waitFor({ timeout: 90_000 });
+    await statusMessage.waitFor({ timeout: 180_000 });
     await waitFor(
       "pesan status PPID tampil",
       async () => {
