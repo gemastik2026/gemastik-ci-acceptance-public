@@ -104,6 +104,13 @@ install -o root -g root -m 0755 "$SCRIPT_DIR/wait-for-status.py" "$MNT/opt/gemas
 install -o root -g root -m 0755 "$SCRIPT_DIR/read-jit-line.py" "$MNT/opt/gemastik-jit/bin/read-jit-line"
 install -o root -g root -m 0755 "$SCRIPT_DIR/guest-init.sh" "$MNT/opt/gemastik-jit/bin/guest-init.sh"
 install -o root -g root -m 0644 "$SCRIPT_DIR/gemastik-jit-guest.service" "$MNT/etc/systemd/system/gemastik-jit-guest.service"
+install -d -o root -g root -m 0755 "$MNT/etc/udev/rules.d"
+install -o root -g root -m 0644 /dev/null "$MNT/etc/udev/rules.d/70-gemastik-virtio-ports.rules"
+printf '%s\n' \
+  'SUBSYSTEM=="virtio-ports", KERNEL=="vport*", ATTR{name}=="gemastik-jit", GROUP="jit", MODE="0660"' \
+  'SUBSYSTEM=="virtio-ports", KERNEL=="vport*", ATTR{name}=="gemastik-result", GROUP="jit", MODE="0660"' \
+  > "$MNT/etc/udev/rules.d/70-gemastik-virtio-ports.rules"
+UDEV_RULE_SHA="$(sha256sum "$MNT/etc/udev/rules.d/70-gemastik-virtio-ports.rules" | awk '{print $1}')"
 mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/gemastik-jit-guest.service "$MNT/etc/systemd/system/multi-user.target.wants/gemastik-jit-guest.service"
 
@@ -150,6 +157,7 @@ test -x "$MNT/opt/gemastik-jit/bin/guest-init.sh"
 test -x "$MNT/opt/gemastik-jit/runner/run.sh"
 test -f "$MNT/opt/gemastik-jit/runner/bin/Runner.Listener"
 test -f "$MNT/opt/gemastik-jit/runner/bin/Runner.Listener.dll" || true
+test -f "$MNT/etc/udev/rules.d/70-gemastik-virtio-ports.rules"
 test -e "$MNT/etc/cloud/cloud-init.disabled"
 test -L "$MNT/etc/systemd/system/multi-user.target.wants/gemastik-jit-guest.service"
 echo "root filesystem free space:"
@@ -221,6 +229,7 @@ manifest = {
         "readJitLine": {"path": "/opt/gemastik-jit/bin/read-jit-line", "sha256": file_sha(os.path.join(script_dir, "read-jit-line.py"))},
         "guestInit": {"path": "/opt/gemastik-jit/bin/guest-init.sh", "sha256": file_sha(os.path.join(script_dir, "guest-init.sh"))},
         "systemdUnit": {"path": "/etc/systemd/system/gemastik-jit-guest.service", "sha256": file_sha(os.path.join(script_dir, "gemastik-jit-guest.service"))},
+        "udevRule": {"path": "/etc/udev/rules.d/70-gemastik-virtio-ports.rules", "sha256": "${UDEV_RULE_SHA}"},
     },
     "kernel": {"version": "${KERNEL_VERSION}", "virtioBuiltin": ["virtio_pci", "virtio_net", "virtio_blk", "virtio_console"]},
     "qemu": {

@@ -230,14 +230,28 @@ def wait_for_result(fd: int, expected: dict[str, object]) -> int:
                 return outcome
 
 
+def open_result_port(timeout_seconds: float = 15.0) -> int:
+    deadline = time.monotonic() + timeout_seconds
+    last_error: OSError | None = None
+    while True:
+        try:
+            return os.open(RESULT_PORT, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        except OSError as exc:
+            last_error = exc
+            if time.monotonic() >= deadline:
+                break
+            select.select([], [], [], 0.2)
+    errno_value = last_error.errno if last_error is not None else None
+    log(f"port hasil tidak tersedia (errno={errno_value})")
+    return -1
+
+
 def main() -> int:
     raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
     expected = validate_request(raw)
 
-    try:
-        fd = os.open(RESULT_PORT, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
-    except OSError:
-        log("port hasil tidak tersedia")
+    fd = open_result_port()
+    if fd < 0:
         return 1
     try:
         configure_raw(fd)

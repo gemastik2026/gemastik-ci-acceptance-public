@@ -74,6 +74,23 @@ import {
 
 const RUN_KEY_PATTERN = /^[1-9][0-9]*-[1-9][0-9]*$/;
 const VM_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
+const RUNTIME_RUN_ROOT_ENTRIES = new Set([
+  ".ephemeral-run.json",
+  "work",
+  "checkout",
+  "config",
+  "runtime",
+  "home",
+  "ai-plane-home",
+  "tmp",
+  "deps",
+  "cache",
+  "quarantine",
+  "cache-overlay",
+  "logs",
+  "bind",
+  "evidence",
+]);
 const RECEIVER_LAUNCHER_CONFIG_DEFAULT = "/etc/gemastik-ephemeral/receiver-launcher.json";
 const WORKER_PROCESS_GRACE_MS = 5_000;
 
@@ -793,6 +810,7 @@ function collectVmHandles(options: {
         options.residue.push(`launcher-run-dir:${errorMessage(error)}`);
       }
       for (const entry of entries) {
+        if (RUNTIME_RUN_ROOT_ENTRIES.has(entry)) continue;
         if (!VM_NAME_PATTERN.test(entry)) {
           options.residue.push(`launcher-run-dir:entri tidak dikenal:${entry}`);
           continue;
@@ -1027,7 +1045,10 @@ function createCleanup(
         if (entries.length === 0) {
           rmdirSync(launcherRunBase);
         } else {
-          for (const entry of entries) pushResidue(`vm-dir:${entry}:masih tersisa`);
+          for (const entry of entries) {
+            if (RUNTIME_RUN_ROOT_ENTRIES.has(entry)) continue;
+            pushResidue(`vm-dir:${entry}:masih tersisa`);
+          }
         }
       } catch (error) {
         pushResidue(`vm-dir:${errorMessage(error)}`);

@@ -92,6 +92,24 @@ if [ -z "$JIT_LINE" ]; then
   exit 0
 fi
 
+prepare_runtime_port() {
+  local port="$1"
+  local attempt
+  for attempt in $(seq 1 100); do
+    if [ -e "$port" ]; then
+      chgrp jit "$port" 2>/dev/null || true
+      chmod 0660 "$port" 2>/dev/null || true
+      return 0
+    fi
+    sleep 0.1
+  done
+  log "runtime port missing: $port"
+  return 1
+}
+
+prepare_runtime_port "$JIT_PORT" || true
+prepare_runtime_port "$RESULT_PORT" || true
+
 log "starting GitHub Actions runner as user jit"
 cd "$JIT_ROOT/runner" || {
   log "runner directory missing"
