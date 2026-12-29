@@ -168,7 +168,9 @@ serta wrapper empat fixed command dan `ssh-dispatch` di
 `/opt/gemastik-ephemeral/bin/`. Dependency Node pengendali dipasang dari
 `package-lock.json` commit `M`; mirror kandidat memakai dependency eksternal
 dari pengendali tepercaya tetapi membuat ulang seluruh workspace link agar
-menunjuk source kandidat `S`. Supervisor SSH memakai akun `gemastik-sv`
+menunjuk source kandidat `S`. Startup Compose staging memeriksa ulang
+kapasitas VRAM GPU runtime dan mengulang sekali setelah cleanup hanya untuk
+kegagalan alokasi VRAM yang terdeteksi. Supervisor SSH memakai akun `gemastik-sv`
 dengan forced command, sedangkan runtime GPU memakai Docker rootless terpisah
 pada socket Unix `gemastik-rt`. Relay egress dan hasil dipasang dari
 `infra/ephemeral-staging/relays/` ke `/opt/gemastik-ephemeral/relays/` dan
