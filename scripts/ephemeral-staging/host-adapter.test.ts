@@ -355,6 +355,31 @@ function stagingEvidenceFixture(
       ],
     },
     models: [{ name: "ollama:test", digest: MODEL_DIGEST }],
+    ollama: {
+      mode: "host",
+      baseUrl: "http://host.docker.internal:11434",
+      tagsUrl: "http://127.0.0.1:11434/api/tags",
+      serverVersion: "0.32.13",
+      containerProbe: {
+        reachable: true,
+        version: "0.32.13",
+        modelCount: 2,
+        embeddingDimensions: 1024,
+        chatResponded: true,
+      },
+      inferenceVerified: true,
+      embeddingVerified: true,
+      models: [
+        {
+          name: "gemma4:26b",
+          expectedDigest: MODEL_DIGEST.replace(/^sha256:/, ""),
+          actualDigest: MODEL_DIGEST.replace(/^sha256:/, ""),
+          expectedSize: 18731025629,
+          actualSize: 18731025629,
+          matched: true,
+        },
+      ],
+    },
     checks,
     assignmentDigest,
     execution: {
@@ -713,6 +738,7 @@ void test("Dispatch menjalankan worker terpisah dengan argumen dan environment m
       GEMASTIK_BROKER_CONFIG: brokerConfigPath,
       BROKER_SIGNING_KEY: SIGNING_KEY,
       PUBLIC_VERIFIER_TOKEN_FILE: tokenFile,
+      STAGING_OLLAMA_HOST_IP: "192.0.2.10",
       DOCKER_HOST: "unix:///run/user/1000/docker.sock",
       LEAK_ME: "tidak-boleh-dibawa",
     };
@@ -765,6 +791,7 @@ void test("Dispatch menjalankan worker terpisah dengan argumen dan environment m
     assert.equal(callEnv["GEMASTIK_BROKER_CONFIG"], brokerConfigPath);
     assert.equal(callEnv["BROKER_SIGNING_KEY"], SIGNING_KEY);
     assert.equal(callEnv["PUBLIC_VERIFIER_TOKEN_FILE"], tokenFile);
+    assert.equal(callEnv["STAGING_OLLAMA_HOST_IP"], "192.0.2.10");
     assert.equal(callEnv["DOCKER_HOST"], "unix:///run/user/1000/docker.sock");
     assert.equal(callEnv["LEAK_ME"], undefined);
     assert.equal(faked.unrefCalled(), true);
@@ -821,6 +848,7 @@ async function setupWorkerSuccess(
       logs.push(line);
     },
     sleep: () => Promise.resolve(),
+    resolveHostIp: () => Promise.resolve("192.0.2.10"),
     fetchImpl: options.assignmentFetch ?? fakeAssignmentFetch(),
     ...(options.tokenFile === true
       ? {}
@@ -950,7 +978,17 @@ void test("Worker sukses memverifikasi penugasan, menjalankan suite, dan menulis
       "utf8",
     );
     assert.match(runtimeEnv, /E2E_PLATFORM_WEB_URL=/);
-    assert.match(runtimeEnv, /STAGING_OLLAMA_TAGS_URL=/);
+    assert.match(runtimeEnv, /OLLAMA_BASE_URL=http:\/\/host\.docker\.internal:11434/);
+    assert.match(runtimeEnv, /AI_PLANE_OLLAMA_URL=http:\/\/host\.docker\.internal:11434/);
+    assert.match(runtimeEnv, /STAGING_OLLAMA_MODE=host/);
+    assert.match(runtimeEnv, /STAGING_OLLAMA_TAGS_URL=http:\/\/127\.0\.0\.1:11434\/api\/tags/);
+    assert.doesNotMatch(runtimeEnv, /OLLAMA_HOST_PORT=/);
+    const overrideMain = readFileSync(
+      path.join(setup.config.workRoot, RUN_KEY, "config", "override-main.yml"),
+      "utf8",
+    );
+    assert.match(overrideMain, /host\.docker\.internal:192\.0\.2\.10/);
+    assert.doesNotMatch(overrideMain, /\n  ollama:\n/);
     const combinedArtifacts =
       readFileSync(paths.workerResultFile, "utf8") +
       readFileSync(paths.guestResultFile, "utf8") +
@@ -1709,12 +1747,13 @@ void test("Akses runtime rootless membuka kandidat dan bind mount tanpa membuka 
       runKey: RUN_KEY,
     });
     assert.equal(lstatSync(stateRunDir).gid, gid);
-    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "ollama")).uid, uid);
     assert.equal(lstatSync(stateRunDir).mode & 0o010, 0o010);
     assert.equal(lstatSync(path.join(stateRunDir, "inventory.json")).mode & 0o040, 0);
     assert.equal(lstatSync(path.join(candidateDir, "source.ts")).gid, gid);
     assert.equal(lstatSync(path.join(candidateDir, "source.ts")).mode & 0o040, 0o040);
-    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "ollama")).mode & 0o777, 0o777);
+    assert.equal(existsSync(path.join(aiPlaneHome, "data", "ollama")), false);
+    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "mineru-api")).uid, uid);
+    assert.equal(lstatSync(path.join(aiPlaneHome, "data", "mineru-api")).gid, gid);
     assert.equal(lstatSync(path.join(aiPlaneHome, "data", "mineru-api")).mode & 0o777, 0o777);
     assert.equal(lstatSync(runRoot).gid, gid);
     for (const shared of ["cache", "tmp", "deps"]) {

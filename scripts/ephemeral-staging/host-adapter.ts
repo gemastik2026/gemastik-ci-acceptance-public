@@ -398,6 +398,7 @@ function buildWorkerEnvironment(
     "GEMASTIK_VERIFIER_APP_FILE",
     "GEMASTIK_GITHUB_API_URL",
     "GEMASTIK_RUNTIME_GID",
+    "STAGING_OLLAMA_HOST_IP",
     "DOCKER_HOST",
   ]) {
     const value = env[key];

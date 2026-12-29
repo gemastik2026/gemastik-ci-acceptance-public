@@ -274,6 +274,31 @@ function stagingEvidenceFixture(
       ],
     },
     models: [{ name: "ollama:test", digest: MODEL_DIGEST }],
+    ollama: {
+      mode: "host",
+      baseUrl: "http://host.docker.internal:11434",
+      tagsUrl: "http://127.0.0.1:11434/api/tags",
+      serverVersion: "0.32.13",
+      containerProbe: {
+        reachable: true,
+        version: "0.32.13",
+        modelCount: 2,
+        embeddingDimensions: 1024,
+        chatResponded: true,
+      },
+      inferenceVerified: true,
+      embeddingVerified: true,
+      models: [
+        {
+          name: "gemma4:26b",
+          expectedDigest: MODEL_DIGEST.replace(/^sha256:/, ""),
+          actualDigest: MODEL_DIGEST.replace(/^sha256:/, ""),
+          expectedSize: 18731025629,
+          actualSize: 18731025629,
+          matched: true,
+        },
+      ],
+    },
     checks: [{ name: "platform-admin-mcp-discovery-publish", status: "success", durationMs: 10 }],
     assignmentDigest: ASSIGNMENT_DIGEST,
     execution: {

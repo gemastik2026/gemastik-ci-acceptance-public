@@ -11,6 +11,7 @@ import {
   rmSync,
   readFileSync,
 } from "node:fs";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { parse as parseYaml } from "yaml";
@@ -35,6 +36,42 @@ import { assignmentEvidenceFile, verifyRunnerAssignmentEvidenceFile } from "./as
 
 export const DEFAULT_RUN_TTL_MS = 6 * 60 * 60 * 1000;
 export const DEFAULT_HOST_LOCK_TTL_MS = 30 * 60 * 1000;
+export const STAGING_OLLAMA_HOST_ALIAS = "host.docker.internal";
+export const STAGING_OLLAMA_PORT = "11434";
+export const STAGING_OLLAMA_BASE_URL = `http://${STAGING_OLLAMA_HOST_ALIAS}:${STAGING_OLLAMA_PORT}`;
+export const STAGING_OLLAMA_TAGS_URL = `http://127.0.0.1:${STAGING_OLLAMA_PORT}/api/tags`;
+
+export function validateStagingHostIpv4(value: string): string {
+  const octets = value.split(".").map(Number);
+  if (
+    octets.length !== 4 ||
+    octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255) ||
+    octets[0] === 0 ||
+    octets[0] === 127 ||
+    octets[0] === 169
+  ) {
+    throw new RuntimeError("Alamat IP host Ollama staging tidak valid");
+  }
+  return value;
+}
+
+export function resolveStagingHostIpv4(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env["STAGING_OLLAMA_HOST_IP"]?.trim();
+  if (configured && configured.length > 0) return validateStagingHostIpv4(configured);
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      if (entry.family !== "IPv4" || entry.internal) continue;
+      try {
+        return validateStagingHostIpv4(entry.address);
+      } catch {
+        continue;
+      }
+    }
+  }
+  throw new RuntimeError(
+    "Alamat IP host Ollama staging tidak dapat ditentukan; set STAGING_OLLAMA_HOST_IP",
+  );
+}
 
 const FULL_GIT_SHA = /^[0-9a-f]{40}$/;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/;
@@ -826,7 +863,6 @@ export interface StagingEnvironmentOptions {
   modelStorageRoot?: string | undefined;
   ports?: Record<string, number> | undefined;
   secrets?: SyntheticSecrets | undefined;
-  ollamaImage?: string | undefined;
 }
 
 export interface StagingEnvironment {
@@ -887,14 +923,14 @@ export function buildStagingEnvironment(options: StagingEnvironmentOptions): Sta
     DUKCAPIL_MCP_PORT: String(ports["dukcapil-mcp"] ?? 14102),
     DPMPTSP_API_PORT: String(ports["dpmptsp-api"] ?? 14003),
     DPMPTSP_MCP_PORT: String(ports["dpmptsp-mcp"] ?? 14103),
-    OLLAMA_BASE_URL: "http://ollama:11434",
-    AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434",
+    OLLAMA_BASE_URL: STAGING_OLLAMA_BASE_URL,
+    AI_PLANE_OLLAMA_URL: STAGING_OLLAMA_BASE_URL,
     AI_PLANE_SERVICE_TOKEN: secrets.lightragServiceToken,
     AI_PLANE_SIGNING_SECRET: secrets.lightragSigningSecret,
     OLLAMA_MODEL: "gemma4:26b",
     OLLAMA_EMBEDDING_MODEL: "bge-m3",
-    OLLAMA_HOST_PORT: String(ports["ollama"] ?? 11434),
-    OLLAMA_IMAGE: options.ollamaImage ?? "ollama/ollama:0.12.0",
+    STAGING_OLLAMA_MODE: "host",
+    STAGING_OLLAMA_TAGS_URL: STAGING_OLLAMA_TAGS_URL,
     MODEL_CACHE_ROOT: modelCache,
     PLATFORM_POSTGRES_VOLUME: `gemastik-${prefix}-platform-postgres`,
     PLATFORM_SEAWEEDFS_VOLUME: `gemastik-${prefix}-platform-seaweedfs`,
@@ -964,7 +1000,7 @@ function quoteEnvValue(value: string): string {
 }
 
 export interface ComposeOverrideDocument {
-  component: "main" | "platform" | "ai-plane" | "firecrawl" | "ollama";
+  component: "main" | "platform" | "ai-plane" | "firecrawl";
   baseFile: string;
   overrideFile: string;
   projectName: string;
@@ -1053,10 +1089,15 @@ export function generateStagingOverrides(options: {
   paths: RunPaths;
   identity: NormalizedRunIdentity;
   environment: StagingEnvironment;
+  hostIp?: string | undefined;
   serviceImages?: Record<string, string> | undefined;
   imageMap?: Record<string, string> | undefined;
 }): StagingOverrides {
   const prefix = options.identity.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  const ollamaHostIp =
+    options.hostIp !== undefined
+      ? validateStagingHostIpv4(options.hostIp)
+      : resolveStagingHostIpv4(options.environment.env);
   const serviceImages = resolveComposeServiceImages({
     ...(options.imageMap ?? {}),
     ...(options.serviceImages ?? {}),
@@ -1082,7 +1123,10 @@ export function generateStagingOverrides(options: {
   atomicWriteFile(rootComposeFile, `${rootLines.join("\n")}\n`, { mode: 0o600 });
 
   const baseServices = collectComposeServiceNames(rootComposeFile);
-  const effectiveServices = [...new Set([...baseServices, "ollama"])].sort();
+  if (baseServices.includes("ollama")) {
+    throw new RuntimeIsolationError("Service ollama lokal tidak diizinkan pada staging host-only");
+  }
+  const effectiveServices = [...baseServices].sort();
   const servicePorts: Record<string, { envKey: string; target: number }> = {
     "platform-db": { envKey: "PLATFORM_DB_PORT", target: 5432 },
     "platform-seaweedfs-s3": { envKey: "PLATFORM_SEAWEEDFS_PORT", target: 8333 },
@@ -1106,6 +1150,8 @@ export function generateStagingOverrides(options: {
       `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
       `    networks:`,
       `      - staging-shared`,
+      `    extra_hosts: !override`,
+      `      - "${STAGING_OLLAMA_HOST_ALIAS}:${ollamaHostIp}"`,
     );
     const image = serviceImages[serviceName];
     if (image) {
@@ -1129,42 +1175,7 @@ export function generateStagingOverrides(options: {
         `      PLATFORM_MCP_AGGREGATE_DEV: "true"`,
       );
     }
-    if (serviceName === "lightrag-adapter") {
-      overrideLines.push(`    extra_hosts: !reset []`);
-    }
   }
-  overrideLines.push(
-    `  ollama:`,
-    `    image: \${OLLAMA_IMAGE:?OLLAMA_IMAGE wajib image terpin}`,
-    `    restart: "no"`,
-    `    runtime: nvidia`,
-    `    gpus:`,
-    `      - driver: nvidia`,
-    `        device_ids: ["1"]`,
-    `        capabilities: ["gpu"]`,
-    `    ports:`,
-    `      - "127.0.0.1:\${OLLAMA_HOST_PORT:?OLLAMA_HOST_PORT wajib port loopback}:11434"`,
-    `    environment:`,
-    `      OLLAMA_HOST: 0.0.0.0:11434`,
-    `      OLLAMA_MODELS: /models`,
-    `      OLLAMA_DEBUG: "0"`,
-    `    volumes:`,
-    `      - \${MODEL_CACHE_ROOT}:/models:ro`,
-    `      - ${options.paths.aiPlaneHome}/data/ollama:/root/.ollama`,
-    `    tmpfs: ["/tmp:size=1g"]`,
-    `    networks:`,
-    `      staging-shared:`,
-    `        aliases:`,
-    `          - host.docker.internal`,
-    `    labels:`,
-    `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
-    `    healthcheck:`,
-    `      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]`,
-    `      interval: 5s`,
-    `      timeout: 5s`,
-    `      retries: 60`,
-    `      start_period: 10s`,
-  );
   atomicWriteFile(overrideFile, `${overrideLines.join("\n")}\n`, { mode: 0o600 });
 
   const files: ComposeOverrideDocument[] = [
@@ -2466,6 +2477,7 @@ export interface StartRunOptions {
   allowedExistingRunRootEntries?: readonly string[] | undefined;
   secrets?: SyntheticSecrets | undefined;
   ports?: Record<string, number> | undefined;
+  hostIp?: string | undefined;
   backend?: RuntimeBackend | undefined;
   runner?: CommandRunner | undefined;
   gpu?:
@@ -2558,6 +2570,7 @@ export function createPreparedRun(options: StartRunOptions): StartedRun {
       paths: created.paths,
       identity,
       environment,
+      ...(options.hostIp !== undefined ? { hostIp: options.hostIp } : {}),
     });
     const preparedInventory = setInventoryStatus(created.inventoryFile, "prepared", now);
     return {

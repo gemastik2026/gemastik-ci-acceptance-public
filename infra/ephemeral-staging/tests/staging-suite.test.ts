@@ -263,7 +263,7 @@ void test("environment E2E eksternal diturunkan dari runtime.env dan path per ru
       DUKCAPIL_MCP_PORT: "14102",
       DPMPTSP_API_PORT: "14003",
       DPMPTSP_MCP_PORT: "14103",
-      OLLAMA_HOST_PORT: "11434",
+      STAGING_OLLAMA_TAGS_URL: "http://127.0.0.1:11434/api/tags",
       PLATFORM_DB_PORT: "15432",
       POSTGRES_USER: "govagent",
       POSTGRES_PASSWORD: "sintetis-db",
@@ -309,6 +309,82 @@ void test("environment E2E eksternal diturunkan dari runtime.env dan path per ru
     assert.ok(env["E2E_REPORT_DIR"]?.startsWith(runRoot));
     assert.equal(env["E2E_MOCK_AI_URL"], undefined);
     assert.ok((env["E2E_INSTITUTION_ADMIN_PASSWORD"] ?? "").length > 0);
+  } finally {
+    cleanupDir(runRoot);
+  }
+});
+
+void test("validasi compose suite mewajibkan Ollama host-only tanpa service lokal", () => {
+  const runRoot = tempDir("gemastik-suite-compose-ollama-");
+  try {
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            ollama: { image: "ollama/ollama:0.12.0" },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /ollama lokal tidak diizinkan/i);
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            "platform-api": {
+              environment: { OLLAMA_BASE_URL: "http://ollama:11434" },
+              extra_hosts: { "host.docker.internal": "192.0.2.10" },
+            },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /OLLAMA_BASE_URL=http:\/\/host\.docker\.internal:11434/);
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            "platform-api": {
+              environment: { OLLAMA_BASE_URL: "http://host.docker.internal:11434" },
+              extra_hosts: { "host.docker.internal": "host-gateway" },
+            },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /host-gateway/);
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            "platform-api": {
+              environment: { AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434" },
+            },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /memetakan host\.docker\.internal/);
+    validateStagingComposeConfig(
+      {
+        name: "gemastik-100-2",
+        services: {
+          "platform-api": {
+            environment: { OLLAMA_BASE_URL: "http://host.docker.internal:11434" },
+            extra_hosts: { "host.docker.internal": "192.0.2.10" },
+          },
+          "lightrag-adapter": {
+            environment: { AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434" },
+            extra_hosts: ["host.docker.internal=192.0.2.10"],
+          },
+        },
+      },
+      { runRoot, approvedReadOnlyCacheRoots: [] },
+    );
   } finally {
     cleanupDir(runRoot);
   }

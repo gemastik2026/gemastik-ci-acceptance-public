@@ -14,6 +14,7 @@ import {
   requireArray,
   requireChoice,
   requireCorrelationId,
+  requireHexDigest,
   requirePositiveInteger,
   requireRepository,
   requireSha,
@@ -174,6 +175,67 @@ export function verifyCheckResults({
   });
 }
 
+export function verifyOllamaHostEvidence(raw: unknown): void {
+  if (!isRecord(raw)) fail("Metadata Ollama host bukti staging tidak tersedia");
+  if (raw["mode"] !== "host") fail("Mode Ollama bukti staging wajib host");
+  if (raw["baseUrl"] !== "http://host.docker.internal:11434") {
+    fail("Base URL Ollama bukti staging wajib host-only");
+  }
+  if (raw["tagsUrl"] !== "http://127.0.0.1:11434/api/tags") {
+    fail("Tags URL Ollama bukti staging wajib loopback host");
+  }
+  requireString(raw["serverVersion"], "evidence.ollama.serverVersion");
+  if (raw["inferenceVerified"] !== true) {
+    fail("Inferensi nyata Ollama host belum terverifikasi");
+  }
+  if (raw["embeddingVerified"] !== true) {
+    fail("Embedding nyata Ollama host belum terverifikasi");
+  }
+  if (!isRecord(raw["containerProbe"])) {
+    fail("Probe container Ollama host tidak tersedia");
+  }
+  const probe = raw["containerProbe"];
+  if (probe["reachable"] !== true) fail("Probe container Ollama host belum terjangkau");
+  requireString(probe["version"], "evidence.ollama.containerProbe.version");
+  if (probe["chatResponded"] !== true) {
+    fail("Probe chat container Ollama host belum berhasil");
+  }
+  requirePositiveInteger(probe["modelCount"], "evidence.ollama.containerProbe.modelCount");
+  requirePositiveInteger(
+    probe["embeddingDimensions"],
+    "evidence.ollama.containerProbe.embeddingDimensions",
+  );
+  const models = requireArray(raw["models"], "evidence.ollama.models");
+  if (models.length === 0) fail("Daftar model Ollama host bukti staging kosong");
+  for (const entry of models) {
+    if (!isRecord(entry)) fail("Entri model Ollama host bukti staging tidak valid");
+    const name = requireString(entry["name"], "evidence.ollama.models.name");
+    const expectedDigest = requireHexDigest(
+      entry["expectedDigest"],
+      `evidence.ollama.models.expectedDigest ${name}`,
+    );
+    const actualDigest = requireHexDigest(
+      entry["actualDigest"],
+      `evidence.ollama.models.actualDigest ${name}`,
+    );
+    const expectedSize = requirePositiveInteger(
+      entry["expectedSize"],
+      `evidence.ollama.models.expectedSize ${name}`,
+    );
+    const actualSize = requirePositiveInteger(
+      entry["actualSize"],
+      `evidence.ollama.models.actualSize ${name}`,
+    );
+    if (
+      entry["matched"] !== true ||
+      expectedDigest !== actualDigest ||
+      expectedSize !== actualSize
+    ) {
+      fail(`Model Ollama host tidak cocok dengan lock: ${name}`);
+    }
+  }
+}
+
 export function verifyRunEvidence(
   evidenceInput: unknown,
   expectedInput: unknown,
@@ -266,6 +328,7 @@ export function verifyRunEvidence(
     const modelName = requireString(model["name"], "model.name");
     checkDigest(model["digest"], `model.digest ${modelName}`);
   }
+  verifyOllamaHostEvidence(evidence["ollama"]);
   const actualEntries = isUnknownArray(build["actual"]) ? build["actual"] : [];
   return {
     kind: "staging-evidence",

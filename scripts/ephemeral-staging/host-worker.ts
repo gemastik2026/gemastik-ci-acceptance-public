@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { createServer } from "node:net";
 import type { Server } from "node:net";
 import path from "node:path";
@@ -43,10 +44,14 @@ import { BrokerError } from "./broker-request.ts";
 import { BrokerStateStore, brokerOwner } from "./broker-state.ts";
 import type { BrokerRunState } from "./broker-state.ts";
 import {
+  STAGING_OLLAMA_BASE_URL,
+  STAGING_OLLAMA_TAGS_URL,
   createDockerRuntimeBackend,
   createPreparedRun,
   defaultCommandRunner,
   provisionPreparedRun,
+  resolveStagingHostIpv4,
+  validateStagingHostIpv4,
 } from "./runtime.ts";
 import type {
   ProvisionPreparedRunOptions,
@@ -255,6 +260,7 @@ export interface HostWorkerDependencies {
     ((options: WaitForRunnerAssignmentOptions) => Promise<RunnerAssignmentResult>) | undefined;
   materializeCandidate?: ((input: MaterializeCandidateInput) => Promise<void> | void) | undefined;
   allocatePorts?: (() => Promise<Record<string, number>>) | undefined;
+  resolveHostIp?: (() => Promise<string>) | undefined;
   createPreparedRun?: ((options: StartRunOptions) => StartedRun) | undefined;
   provisionPreparedRun?:
     ((started: StartedRun, options: ProvisionPreparedRunOptions) => StartedRun) | undefined;
@@ -776,7 +782,6 @@ export function prepareRootlessRuntimeAccess(options: {
   const aiPlaneHome = path.join(options.runRoot, "ai-plane-home");
   const prefix = options.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   const bindRoots = [
-    path.join(aiPlaneHome, "data", "ollama"),
     path.join(aiPlaneHome, "data", "mineru-api"),
     path.join(aiPlaneHome, "data", "firecrawl-postgres"),
     path.join(aiPlaneHome, "data", "index-slots", prefix, "postgres"),
@@ -899,7 +904,6 @@ const STAGING_PORT_NAMES = [
   "dukcapil-mcp",
   "dpmptsp-api",
   "dpmptsp-mcp",
-  "ollama",
 ] as const;
 
 export async function allocateStagingLoopbackPorts(): Promise<Record<string, number>> {
@@ -987,6 +991,31 @@ function runtimeUidFromEnv(env: NodeJS.ProcessEnv): number | null {
   return null;
 }
 
+export async function resolveStagingOllamaHostIp(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const configured = env["STAGING_OLLAMA_HOST_IP"]?.trim();
+  if (configured && configured.length > 0) return validateStagingHostIpv4(configured);
+  try {
+    const ip = await new Promise<string>((resolveIp, rejectIp) => {
+      const socket = createSocket("udp4");
+      const reject = (): void => {
+        socket.close();
+        rejectIp(new BrokerError("Alamat IP host Ollama staging tidak dapat ditentukan"));
+      };
+      socket.once("error", reject);
+      socket.connect(53, "1.1.1.1", () => {
+        const address = socket.address().address;
+        socket.close();
+        resolveIp(address);
+      });
+    });
+    return validateStagingHostIpv4(ip);
+  } catch {
+    return resolveStagingHostIpv4(env);
+  }
+}
+
 export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   const e: Record<string, string> = { ...prepared.environment.env };
   const get = (key: string, fallback = ""): string => {
@@ -1021,8 +1050,10 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   const dpmptspApiUrl = `http://127.0.0.1:${get("DPMPTSP_API_PORT", "14003")}`;
   const dpmptspMcpUrl = `http://127.0.0.1:${get("DPMPTSP_MCP_PORT", "14103")}`;
   const seaweedPublicUrl = `http://127.0.0.1:${get("PLATFORM_SEAWEEDFS_PORT", "18333")}`;
-  const ollamaTagsUrl = `http://127.0.0.1:${get("OLLAMA_HOST_PORT", "11434")}/api/tags`;
 
+  setDefault("OLLAMA_BASE_URL", STAGING_OLLAMA_BASE_URL);
+  setDefault("AI_PLANE_OLLAMA_URL", STAGING_OLLAMA_BASE_URL);
+  setDefault("STAGING_OLLAMA_MODE", "host");
   setDefault("APP_URL", platformWebUrl);
   setDefault("STORAGE_PUBLIC_ENDPOINT", seaweedPublicUrl);
   setDefault("GOV_AGENT_ATTACHMENT_KEY", randomBase64Key());
@@ -1093,7 +1124,7 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   setDefault("E2E_INSTITUTION_ADMIN_EMAIL", get("BOOTSTRAP_ADMIN_EMAIL"));
   setDefault("E2E_INSTITUTION_ADMIN_PASSWORD", get("BOOTSTRAP_ADMIN_PASSWORD"));
   setDefault("E2E_INSTITUTION_ADMIN_NAME", "Staging Admin");
-  setDefault("STAGING_OLLAMA_TAGS_URL", ollamaTagsUrl);
+  setDefault("STAGING_OLLAMA_TAGS_URL", STAGING_OLLAMA_TAGS_URL);
 
   const entries = Object.entries(e)
     .filter(([key]) => /^[A-Z0-9_]+$/.test(key))
@@ -1343,6 +1374,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
     });
 
     const ports = await (deps.allocatePorts ?? allocateStagingLoopbackPorts)();
+    const hostIp = await (deps.resolveHostIp ?? (() => resolveStagingOllamaHostIp(options.env)))();
     const createPrepared = deps.createPreparedRun ?? createPreparedRun;
     const prepared = createPrepared({
       stateRoot: config.stateRoot,
@@ -1359,6 +1391,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       hostLockTtlMs: config.hostLockTtlMs,
       owner: brokerOwner(runKey),
       ports,
+      hostIp,
       now: () => now(),
       allowedExistingRunRootEntries: [state.receiverVm.vmName],
       ...(deps.commandRunner ? { runner: deps.commandRunner } : {}),

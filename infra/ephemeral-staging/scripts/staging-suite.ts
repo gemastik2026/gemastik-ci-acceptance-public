@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createSocket } from "node:dgram";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import {
   chmodSync,
   closeSync,
@@ -47,6 +47,9 @@ const TRUSTED_CONTROLLER_FILES = [
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
+const STAGING_OLLAMA_BASE_URL = "http://host.docker.internal:11434";
+const STAGING_OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags";
+const OLLAMA_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 let diagnosticRunRoot: string | null = null;
 
 interface ListRunOptions {
@@ -64,6 +67,36 @@ interface ListRunResult {
 interface ModelDigest {
   name: string;
   digest: string;
+}
+
+interface OllamaLockModel {
+  name: string;
+  digest: string;
+  size: number;
+}
+
+interface OllamaHostEvidence {
+  mode: "host";
+  baseUrl: string;
+  tagsUrl: string;
+  serverVersion: string;
+  containerProbe: {
+    reachable: true;
+    version: string;
+    modelCount: number;
+    embeddingDimensions: number;
+    chatResponded: true;
+  };
+  inferenceVerified: true;
+  embeddingVerified: true;
+  models: Array<{
+    name: string;
+    expectedDigest: string;
+    actualDigest: string;
+    expectedSize: number;
+    actualSize: number;
+    matched: true;
+  }>;
 }
 
 interface E2eCheck {
@@ -100,6 +133,90 @@ function isErrorCode(error: unknown, code: string): boolean {
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(resolve(root), resolve(candidate));
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function isValidHostIpv4(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const octets = value.split(".").map(Number);
+  return (
+    octets.length === 4 &&
+    octets.every((octet) => Number.isInteger(octet) && octet >= 0 && octet <= 255) &&
+    octets[0] !== 0 &&
+    octets[0] !== 127 &&
+    octets[0] !== 169
+  );
+}
+
+function parseExtraHosts(serviceRaw: Record<string, unknown>): Map<string, string> {
+  const result = new Map<string, string>();
+  const raw = serviceRaw["extra_hosts"];
+  if (isRecord(raw)) {
+    for (const [host, address] of Object.entries(raw)) {
+      if (typeof address === "string") result.set(host, address);
+    }
+    return result;
+  }
+  if (!isUnknownArray(raw)) return result;
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const colon = entry.indexOf(":");
+    const equals = entry.indexOf("=");
+    const candidates = [colon, equals].filter((index) => index > 0);
+    const separator = candidates.length > 0 ? Math.min(...candidates) : -1;
+    if (separator <= 0) continue;
+    result.set(entry.slice(0, separator), entry.slice(separator + 1));
+  }
+  return result;
+}
+
+function httpJsonRequest(
+  url: URL,
+  method: "GET" | "POST",
+  body?: unknown,
+  timeoutMs = 15_000,
+): Promise<unknown> {
+  return new Promise((resolveRequest, rejectRequest) => {
+    const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const req = httpRequest(
+      url,
+      {
+        method,
+        timeout: timeoutMs,
+        headers:
+          payload === undefined
+            ? {}
+            : {
+                "content-type": "application/json",
+                "content-length": String(payload.length),
+              },
+      },
+      (res) => {
+        let raw = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          raw += chunk;
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) {
+            rejectRequest(new Error(`HTTP ${String(status)} dari ${url.origin}${url.pathname}`));
+            return;
+          }
+          try {
+            resolveRequest(JSON.parse(raw) as unknown);
+          } catch {
+            rejectRequest(new Error("Respons Ollama host bukan JSON valid"));
+          }
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Permintaan Ollama host melewati batas waktu"));
+    });
+    req.on("error", rejectRequest);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
 }
 
 function checkRegularFile(path: string, missingMessage: string, notRegularMessage: string): void {
@@ -457,11 +574,12 @@ export function buildE2eEnvironment(options: BuildE2eEnvironmentOptions): NodeJS
     configuredControlledPage && configuredControlledPage.length > 0
       ? configuredControlledPage
       : `http://controlled.synthetic.test/berita-${runKey}`;
-  const configuredOllamaTags = baseEnv["STAGING_OLLAMA_TAGS_URL"]?.trim();
+  const configuredOllamaTags =
+    baseEnv["STAGING_OLLAMA_TAGS_URL"]?.trim() || runtimeEnv["STAGING_OLLAMA_TAGS_URL"]?.trim();
   const ollamaTagsUrl =
     configuredOllamaTags && configuredOllamaTags.length > 0
       ? configuredOllamaTags
-      : loopbackServiceUrl(runtimeEnv, "OLLAMA_HOST_PORT", "/api/tags");
+      : STAGING_OLLAMA_TAGS_URL;
   const institutionPassword =
     baseEnv["E2E_INSTITUTION_ADMIN_PASSWORD"]?.trim() || `Inst-${runKey}-Sintetis!1`;
   const institutionEmail =
@@ -671,10 +789,38 @@ export function validateStagingComposeConfig(
       errors.push(`Jaringan eksternal tidak diizinkan: ${name}`);
   }
   const services = isRecord(input["services"]) ? input["services"] : {};
+  if (services["ollama"] !== undefined) {
+    errors.push("Layanan ollama lokal tidak diizinkan pada staging host-only");
+  }
   for (const [serviceName, serviceRaw] of Object.entries(services)) {
     if (!isRecord(serviceRaw)) {
       errors.push(`Definisi layanan tidak valid: ${serviceName}`);
       continue;
+    }
+    const environment = isRecord(serviceRaw["environment"]) ? serviceRaw["environment"] : {};
+    const ollamaConsumers = ["OLLAMA_BASE_URL", "AI_PLANE_OLLAMA_URL"].filter(
+      (key) => key in environment,
+    );
+    for (const key of ollamaConsumers) {
+      if (environment[key] !== STAGING_OLLAMA_BASE_URL) {
+        errors.push(
+          `Layanan ${serviceName} wajib memakai ${key}=${STAGING_OLLAMA_BASE_URL}, bukan ${String(environment[key])}`,
+        );
+      }
+    }
+    const extraHosts = parseExtraHosts(serviceRaw);
+    for (const [host, address] of extraHosts) {
+      if (address === "host-gateway" || address === "host-gateway-v6") {
+        errors.push(
+          `Layanan ${serviceName} tidak boleh memakai ${host}:${address} untuk Ollama host`,
+        );
+      }
+    }
+    if (ollamaConsumers.length > 0) {
+      const mapped = extraHosts.get("host.docker.internal");
+      if (!isValidHostIpv4(mapped)) {
+        errors.push(`Layanan ${serviceName} wajib memetakan host.docker.internal ke IP host valid`);
+      }
     }
     if (serviceRaw["privileged"] === true) {
       errors.push(`Layanan ${serviceName} tidak boleh privileged`);
@@ -1114,6 +1260,174 @@ export function verifyE2eReport(
   return checks;
 }
 
+function ollamaLockModels(mirrorRoot: string): OllamaLockModel[] {
+  const lockFile = join(mirrorRoot, "systems", "ai-plane", "models.lock.json");
+  const lock = parseJson(readFileSync(lockFile, "utf8"), "models.lock.json");
+  if (!isRecord(lock) || !isRecord(lock["ollama"])) {
+    fail("Lock model Ollama tidak tersedia");
+  }
+  const models: OllamaLockModel[] = [];
+  for (const [name, entry] of Object.entries(lock["ollama"])) {
+    if (
+      !isRecord(entry) ||
+      typeof entry["digest"] !== "string" ||
+      !DIGEST_HEX.test(entry["digest"]) ||
+      typeof entry["size"] !== "number" ||
+      !Number.isSafeInteger(entry["size"]) ||
+      entry["size"] <= 0
+    ) {
+      fail(`Entri lock model Ollama tidak valid: ${name}`);
+    }
+    models.push({ name, digest: entry["digest"], size: entry["size"] });
+  }
+  if (models.length === 0) fail("Lock model Ollama kosong");
+  return models;
+}
+
+function requireOllamaModelName(
+  value: string | undefined,
+  fallback: string,
+  label: string,
+): string {
+  const candidate = value?.trim() || fallback;
+  if (!OLLAMA_MODEL_NAME.test(candidate)) fail(`${label} tidak valid`);
+  return candidate;
+}
+
+async function verifyHostOllama(options: {
+  tagsUrl: URL;
+  mirrorRoot: string;
+  runtimeEnv: Record<string, string>;
+  baseEnv: NodeJS.ProcessEnv;
+  projectName: string;
+}): Promise<OllamaHostEvidence> {
+  const lockModels = ollamaLockModels(options.mirrorRoot);
+  const versionUrl = new URL(options.tagsUrl.href);
+  versionUrl.pathname = "/api/version";
+  versionUrl.search = "";
+  versionUrl.hash = "";
+  const versionPayload = await httpJsonRequest(versionUrl, "GET");
+  if (!isRecord(versionPayload)) fail("Respons versi Ollama host tidak valid");
+  const serverVersion = requireString(versionPayload["version"], "ollama.version");
+  if (!/^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$/.test(serverVersion)) {
+    fail("Versi server Ollama host tidak valid");
+  }
+  const tagsPayload = await httpJsonRequest(options.tagsUrl, "GET");
+  if (!isRecord(tagsPayload) || !isUnknownArray(tagsPayload["models"])) {
+    fail("Respons daftar model Ollama host tidak valid");
+  }
+  const available = new Map<string, { digest: string; size: number }>();
+  for (const item of tagsPayload["models"]) {
+    if (
+      !isRecord(item) ||
+      typeof item["name"] !== "string" ||
+      typeof item["digest"] !== "string" ||
+      typeof item["size"] !== "number"
+    ) {
+      continue;
+    }
+    available.set(item["name"], { digest: item["digest"], size: item["size"] });
+  }
+  const modelChecks = lockModels.map((expected) => {
+    const actual = available.get(expected.name);
+    if (!actual) fail(`Model Ollama host tidak tersedia: ${expected.name}`);
+    if (actual.digest !== expected.digest) {
+      fail(`Digest model Ollama host tidak cocok: ${expected.name}`);
+    }
+    if (actual.size !== expected.size) {
+      fail(`Ukuran model Ollama host tidak cocok: ${expected.name}`);
+    }
+    return {
+      name: expected.name,
+      expectedDigest: expected.digest,
+      actualDigest: actual.digest,
+      expectedSize: expected.size,
+      actualSize: actual.size,
+      matched: true as const,
+    };
+  });
+  const chatModel = requireOllamaModelName(
+    options.runtimeEnv["OLLAMA_MODEL"],
+    "gemma4:26b",
+    "OLLAMA_MODEL",
+  );
+  const embeddingModel = requireOllamaModelName(
+    options.runtimeEnv["OLLAMA_EMBEDDING_MODEL"],
+    "bge-m3",
+    "OLLAMA_EMBEDDING_MODEL",
+  );
+  const containers = run(
+    "docker",
+    [
+      "ps",
+      "--filter",
+      `label=com.docker.compose.project=${options.projectName}`,
+      "--filter",
+      "label=com.docker.compose.service=platform-api",
+      "--format",
+      "{{.ID}}",
+    ],
+    { cwd: options.mirrorRoot, env: options.baseEnv, label: "container platform-api probe Ollama" },
+  )
+    .stdout.trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (containers.length !== 1) {
+    fail("Container platform-api untuk probe Ollama host tidak ditemukan secara unik");
+  }
+  const probeScript = [
+    "(async()=>{",
+    `const base=${JSON.stringify(STAGING_OLLAMA_BASE_URL)};`,
+    "const signal=AbortSignal.timeout(240000);",
+    "const get=async(p)=>{const r=await fetch(base+p,{signal});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();};",
+    "const post=async(p,b)=>{const r=await fetch(base+p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b),signal});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();};",
+    "const version=await get('/api/version');",
+    "const tags=await get('/api/tags');",
+    `const embed=await post('/api/embed',{model:${JSON.stringify(embeddingModel)},input:'staging host ollama probe'});`,
+    `const chat=await post('/api/chat',{model:${JSON.stringify(chatModel)},messages:[{role:'user',content:'Balas satu kata: siap'}],stream:false,options:{num_predict:1,temperature:0}});`,
+    "const dims=Array.isArray(embed.embeddings)&&Array.isArray(embed.embeddings[0])?embed.embeddings[0].length:0;",
+    "const content=chat&&chat.message&&typeof chat.message.content==='string'?chat.message.content:'';",
+    "process.stdout.write(JSON.stringify({version:version.version,modelCount:Array.isArray(tags.models)?tags.models.length:0,embeddingDimensions:dims,chatResponded:content.length>0}));",
+    "})().catch((e)=>{console.error(String(e&&e.message||e));process.exit(1);});",
+  ].join("");
+  const probeResult = run("docker", ["exec", containers[0] ?? "", "node", "-e", probeScript], {
+    cwd: options.mirrorRoot,
+    env: options.baseEnv,
+    label: "probe inferensi dan embedding Ollama host dari container",
+    timeoutMs: 300_000,
+  });
+  const probe = parseJsonOutput(probeResult.stdout, "probe Ollama host");
+  if (
+    !isRecord(probe) ||
+    probe["chatResponded"] !== true ||
+    typeof probe["embeddingDimensions"] !== "number" ||
+    !Number.isSafeInteger(probe["embeddingDimensions"]) ||
+    probe["embeddingDimensions"] <= 0 ||
+    typeof probe["modelCount"] !== "number" ||
+    !Number.isSafeInteger(probe["modelCount"]) ||
+    probe["modelCount"] < lockModels.length ||
+    probe["version"] !== serverVersion
+  ) {
+    fail("Probe inferensi dan embedding Ollama host dari container tidak valid");
+  }
+  return {
+    mode: "host",
+    baseUrl: STAGING_OLLAMA_BASE_URL,
+    tagsUrl: options.tagsUrl.href,
+    serverVersion,
+    containerProbe: {
+      reachable: true,
+      version: serverVersion,
+      modelCount: probe["modelCount"],
+      embeddingDimensions: probe["embeddingDimensions"],
+      chatResponded: true,
+    },
+    inferenceVerified: true,
+    embeddingVerified: true,
+    models: modelChecks,
+  };
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const runRoot = resolve(requireArg(args, "run-root"));
@@ -1139,6 +1453,18 @@ async function main(): Promise<void> {
   const runKey = `${runId}-${runAttempt}`;
   const mode = process.env["MODE"] === "cold" ? "cold" : "warm";
   const runtimeEnv = parseEnvFile(join(runRoot, "config", "runtime.env"));
+  if (runtimeEnv["STAGING_OLLAMA_MODE"] !== "host") {
+    fail("Mode Ollama staging wajib host-only");
+  }
+  if (
+    runtimeEnv["OLLAMA_BASE_URL"] !== STAGING_OLLAMA_BASE_URL ||
+    runtimeEnv["AI_PLANE_OLLAMA_URL"] !== STAGING_OLLAMA_BASE_URL
+  ) {
+    fail(`Endpoint Ollama staging wajib ${STAGING_OLLAMA_BASE_URL}`);
+  }
+  if (runtimeEnv["OLLAMA_HOST_PORT"] !== undefined || runtimeEnv["OLLAMA_IMAGE"] !== undefined) {
+    fail("Konfigurasi Ollama lokal staging tidak diizinkan");
+  }
   const baseEnv: NodeJS.ProcessEnv = buildBaseEnvironment(process.env, runtimeEnv, runRoot);
   const verifyCandidateHead = (directory: string, label: string): void => {
     const result = run("git", ["-C", directory, "rev-parse", "HEAD"], {
@@ -1420,15 +1746,23 @@ async function main(): Promise<void> {
   );
   if (
     ollamaTags.protocol !== "http:" ||
-    !["ollama", "127.0.0.1", "localhost", "[::1]"].includes(ollamaTags.hostname) ||
+    ollamaTags.hostname !== "127.0.0.1" ||
+    ollamaTags.port !== "11434" ||
     ollamaTags.pathname !== "/api/tags" ||
     ollamaTags.username ||
     ollamaTags.password ||
     ollamaTags.search ||
     ollamaTags.hash
   ) {
-    fail("Endpoint digest Ollama wajib berada dalam runtime staging");
+    fail("Endpoint Ollama staging wajib host-only 127.0.0.1:11434");
   }
+  const hostOllamaEvidence = await verifyHostOllama({
+    tagsUrl: ollamaTags,
+    mirrorRoot,
+    runtimeEnv,
+    baseEnv,
+    projectName: `gemastik-${runKey}`,
+  });
   run(
     "python3",
     [
@@ -1509,6 +1843,7 @@ async function main(): Promise<void> {
       actual: actual.map((entry) => ({ ...entry, runningImageDigest: entry.digest })),
     },
     models: modelDigests(mirrorRoot),
+    ollama: hostOllamaEvidence,
     checks,
     ...(trivyExclusions.length > 0
       ? {

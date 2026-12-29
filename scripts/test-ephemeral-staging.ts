@@ -846,6 +846,11 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       environment.secrets.lightragSigningSecret,
     );
     assert.equal(environment.env["AI_PLANE_OLLAMA_URL"], "http://host.docker.internal:11434");
+    assert.equal(environment.env["OLLAMA_BASE_URL"], "http://host.docker.internal:11434");
+    assert.equal(environment.env["STAGING_OLLAMA_MODE"], "host");
+    assert.equal(environment.env["STAGING_OLLAMA_TAGS_URL"], "http://127.0.0.1:11434/api/tags");
+    assert.equal(environment.env["OLLAMA_HOST_PORT"], undefined);
+    assert.equal(environment.env["OLLAMA_IMAGE"], undefined);
     assert.equal(environment.env["NODE_ENV"], "development");
     assert.equal(environment.env["ENVIRONMENT"], "test");
     assert.equal(environment.env["PLATFORM_MCP_AGGREGATE_DEV"], "true");
@@ -858,6 +863,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       paths,
       identity,
       environment,
+      hostIp: "192.0.2.10",
     });
     assert.equal(overrides.files.length, 1);
     const main = readFileSync(overrides.overrideFiles["main"] ?? "", "utf8");
@@ -865,12 +871,15 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(main.includes("staging-shared"));
     assert.ok(main.includes("NODE_ENV: development"));
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
-    assert.ok(main.includes("extra_hosts: !reset []"));
-    assert.ok(main.includes("- host.docker.internal"));
+    assert.ok(main.includes("extra_hosts: !override"));
+    assert.ok(main.includes('- "host.docker.internal:192.0.2.10"'));
+    assert.ok(!main.includes("extra_hosts: !reset []"));
     assert.ok(main.includes("ports: !override"));
     assert.ok(main.includes("127.0.0.1:${PLATFORM_API_PORT:?"));
     assert.ok(main.includes("127.0.0.1:${DUKCAPIL_MCP_PORT:?"));
-    assert.ok(main.includes("127.0.0.1:${OLLAMA_HOST_PORT:?"));
+    assert.ok(!main.includes("OLLAMA_HOST_PORT"));
+    assert.ok(!main.includes("runtime: nvidia"));
+    assert.ok(!main.includes("\n  ollama:\n"));
     assert.ok(!main.includes("gemastik_default"));
     const rootCompose = readFileSync(path.join(paths.configDir, "compose-root.yml"), "utf8");
     assert.ok(rootCompose.includes("gemastik-777-2"));
@@ -881,6 +890,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       paths,
       identity,
       environment,
+      hostIp: "192.0.2.10",
       imageMap: { "platform-api": "gemastik-ci-platform-api:lama" },
       serviceImages: {
         "platform-api": "gemastik-ci-platform-api:777-2-abc",
@@ -892,12 +902,9 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(mainMapped.includes('image: "gemastik-ci-ppid-api:777-2-def"'));
     assert.ok(mainMapped.includes("pull_policy: never"));
     assert.ok(mainMapped.includes("build: !reset null"));
-    const ollamaBlock = mainMapped.slice(mainMapped.indexOf("  ollama:\n"));
-    assert.ok(ollamaBlock.length > 0);
-    assert.ok(!ollamaBlock.includes("gemastik-ci-platform-api"));
-    assert.ok(ollamaBlock.includes("${MODEL_CACHE_ROOT}:/models:ro"));
-    assert.ok(ollamaBlock.includes("runtime: nvidia"));
-    assert.ok(ollamaBlock.includes('device_ids: ["1"]'));
+    assert.ok(!mainMapped.includes("\n  ollama:\n"));
+    assert.ok(!mainMapped.includes("OLLAMA_IMAGE"));
+    assert.ok(!mainMapped.includes("MODEL_CACHE_ROOT}:/models:ro"));
     const plan: unknown = JSON.parse(
       readFileSync(path.join(paths.configDir, "compose-plan.json"), "utf8"),
     );
@@ -914,7 +921,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(Array.isArray(mainServices));
     assert.ok(mainServices.includes("platform-api"));
     assert.ok(mainServices.includes("ppid-api"));
-    assert.ok(mainServices.includes("ollama"));
+    assert.ok(!mainServices.includes("ollama"));
   });
 });
 
@@ -958,12 +965,12 @@ void test("Cache model staging dipetakan ke AI_PLANE_HOME/data/models secara ama
 void test("Port loopback staging dialokasikan unik per run", async () => {
   const ports = await allocateStagingLoopbackPorts();
   const values = Object.values(ports);
-  assert.equal(values.length, 14);
+  assert.equal(values.length, 13);
   assert.equal(new Set(values).size, values.length);
   for (const port of values) {
     assert.equal(Number.isInteger(port) && port > 0 && port <= 65535, true);
   }
-  assert.equal("ollama" in ports, true);
+  assert.equal("ollama" in ports, false);
   assert.equal("platform-api" in ports, true);
 });
 
