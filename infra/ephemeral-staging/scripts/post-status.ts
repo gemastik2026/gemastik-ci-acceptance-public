@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import {
+  appendGithubOutputs,
   fail,
   isRecord,
   jsonOutput,
@@ -133,6 +134,7 @@ async function main(): Promise<void> {
     description: requireArg(args, "description"),
     targetUrl: optionalArg(args, "target-url"),
   });
+  appendGithubOutputs(optionalArg(args, "github-output"), { status_id: result.id });
   jsonOutput(result);
 }
 

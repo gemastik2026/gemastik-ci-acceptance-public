@@ -1,11 +1,14 @@
 set -euo pipefail
 range=--all
 if [[ ${BASE_SHA:-} == 0000000000000000000000000000000000000000 ]]; then
-  if ! git rev-parse --verify --quiet refs/remotes/origin/staging >/dev/null; then
-    echo "::error::Ref staging untuk merge-base gitleaks tidak tersedia" >&2
+  if git rev-parse --verify --quiet refs/remotes/origin/staging >/dev/null; then
+    BASE_SHA="$(git merge-base refs/remotes/origin/staging HEAD)"
+  elif git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    BASE_SHA="$(git merge-base refs/remotes/origin/main HEAD)"
+  else
+    echo "::error::Ref staging atau main untuk merge-base gitleaks tidak tersedia" >&2
     exit 1
   fi
-  BASE_SHA="$(git merge-base refs/remotes/origin/staging HEAD)"
 fi
 if [[ -n ${BASE_SHA:-} ]]; then
   if [[ ! $BASE_SHA =~ ^[0-9a-f]{40}$ ]]; then

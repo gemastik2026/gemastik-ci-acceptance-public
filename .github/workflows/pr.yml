@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - staging
+      - main
     types:
       - opened
       - synchronize
@@ -597,6 +598,22 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22.24.0"
+      - name: Tolak PR main tanpa pengecualian pemasangan
+        if: github.event.pull_request.base.ref == 'main' && (github.event.action != 'edited' || github.event.changes.base != null)
+        env:
+          INSTALL_HEAD_SHA: ${{ vars.CI_INSTALL_HEAD_SHA }}
+          INSTALL_BASE_SHA: ${{ vars.CI_INSTALL_BASE_SHA }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$INSTALL_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" == "$INSTALL_HEAD_SHA" && "$INSTALL_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" == "$INSTALL_BASE_SHA" && "$HEAD_REPO" == "$REPOSITORY" ]]; then
+            exit 0
+          fi
+          echo "::error::PR ke main hanya diizinkan untuk pemasangan produksi yang dipatok." >&2
+          exit 1
       - name: Cocokkan hasil pekerjaan wajib
         if: github.event.action != 'edited' || github.event.changes.base != null
         env:

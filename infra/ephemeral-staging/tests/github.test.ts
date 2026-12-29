@@ -19,6 +19,7 @@ import {
 import { createAppJwt, mintInstallationToken, revokeToken } from "../scripts/github-app-token.ts";
 import { generateJitRunner, verifyRunnerRemoved } from "../scripts/jit-runner.ts";
 import { postCommitStatus } from "../scripts/post-status.ts";
+import { verifyNightlyStatus } from "../scripts/verify-nightly-status.ts";
 import { isRecord } from "../scripts/lib/contracts.ts";
 import {
   CORRELATION,
@@ -542,7 +543,7 @@ void test("github app token membuat JWT, meminta izin terbatas, dan mencabut tok
     assert.match(headers.get("Authorization") ?? "", /^Bearer /);
     const body = parseBodyRecord(init);
     assert.deepEqual(body["permissions"], { actions: "read" });
-    assert.deepEqual(body["repository_names"], ["gemastik"]);
+    assert.deepEqual(body["repositories"], ["gemastik"]);
     return { status: 201, body: { token: "tok", expires_at: "2026-12-28T00:00:00Z" } };
   });
   const minted = await mintInstallationToken({
@@ -677,6 +678,64 @@ void test("postCommitStatus mengirim status ke SHA kandidat dan memvalidasi targ
       targetUrl: "http://insecure.invalid",
     }),
     /https/,
+  );
+});
+
+void test("verifikasi status nightly menolak status, penerbit, dan target URL yang salah", async () => {
+  const expected = {
+    token: "token",
+    apiUrl: "https://api.example",
+    repository: REPOSITORY,
+    candidateSha: SHA_B,
+    expectedStatusId: 7,
+    expectedPublisherUserId: 99,
+    expectedTargetUrl: `https://github.com/${REPOSITORY}/actions/runs/100/attempts/1`,
+  };
+  const status = {
+    id: 7,
+    state: "success",
+    context: "nightly-validation",
+    target_url: expected.expectedTargetUrl,
+    creator: { id: 99 },
+  };
+  const fetchWith = (entries: unknown[]) => () =>
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify(entries)),
+    });
+  const verified = await verifyNightlyStatus({
+    ...expected,
+    fetchImpl: fetchWith([status]),
+  });
+  assert.equal(verified.id, 7);
+  await assert.rejects(
+    verifyNightlyStatus({
+      ...expected,
+      fetchImpl: fetchWith([{ ...status, state: "failure" }]),
+    }),
+    /belum sukses/,
+  );
+  await assert.rejects(
+    verifyNightlyStatus({
+      ...expected,
+      fetchImpl: fetchWith([{ ...status, creator: { id: 1 } }]),
+    }),
+    /Penerbit status tidak cocok/,
+  );
+  await assert.rejects(
+    verifyNightlyStatus({
+      ...expected,
+      fetchImpl: fetchWith([{ ...status, target_url: "https://example.invalid/run" }]),
+    }),
+    /Target URL status/,
+  );
+  await assert.rejects(
+    verifyNightlyStatus({
+      ...expected,
+      fetchImpl: fetchWith([{ ...status, id: 8 }, status]),
+    }),
+    /bukan milik percobaan ini/,
   );
 });
 

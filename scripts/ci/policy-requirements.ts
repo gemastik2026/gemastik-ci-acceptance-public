@@ -881,8 +881,11 @@ export function verifyWorkflowSafety(workflows: Record<string, string>): string[
       !/^ {6}- security\r?$/m.test(pr))
   )
     errors.push("Pemeriksaan keamanan wajib pada PR");
-  if (pr && !/^ {2}pull_request:\s*\r?\n {4}branches:\s*\r?\n {6}- staging\s*$/m.test(pr)) {
-    errors.push("PR validation wajib menargetkan staging");
+  if (
+    pr &&
+    !/^ {2}pull_request:\s*\r?\n {4}branches:\s*\r?\n {6}- staging\s*\r?\n {6}- main\s*$/m.test(pr)
+  ) {
+    errors.push("PR validation wajib menargetkan staging dan main untuk pemasangan");
   }
   const fast = workflows[".github/workflows/fast.yml"];
   if (fast && !/^ {4}branches-ignore:\s*\r?\n {6}- main\s*\r?\n {6}- staging\s*$/m.test(fast)) {

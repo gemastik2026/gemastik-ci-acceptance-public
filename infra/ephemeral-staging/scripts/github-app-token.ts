@@ -117,11 +117,11 @@ export async function mintInstallationToken({
   const allowedPermissions = validatePermissions(permissions);
   const body: {
     permissions: Record<string, "read" | "write">;
-    repository_names?: string[];
+    repositories?: string[];
   } = { permissions: allowedPermissions };
   if (repository !== undefined) {
     const repo = requireRepository(repository, "repository");
-    body.repository_names = [repo.slice(repo.indexOf("/") + 1)];
+    body.repositories = [repo.slice(repo.indexOf("/") + 1)];
   }
   const response = await fetcher(
     `${apiBase}/app/installations/${String(installation)}/access_tokens`,

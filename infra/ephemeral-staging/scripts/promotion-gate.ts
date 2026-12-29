@@ -31,6 +31,7 @@ import {
 } from "./lib/evidence.ts";
 import { loadRunContract, validateRunIdentity } from "./lib/identity.ts";
 import type { RunContract } from "./lib/identity.ts";
+import { verifyNightlyStatus } from "./verify-nightly-status.ts";
 import { verifyRunEvidence } from "./verify-run-evidence.ts";
 
 const defaultStagingConfigFile = fileURLToPath(
@@ -701,7 +702,7 @@ function readGitState({
   };
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const bareRepo = requireArg(args, "bare-repo");
   const mainRef = optionalArg(args, "main-ref") ?? "refs/heads/main";
@@ -771,6 +772,19 @@ function main(): void {
   });
   const executePush = requireBoolean(optionalArg(args, "execute-push") ?? "false", "execute-push");
   if (executePush) {
+    if (!runIdentityFile) fail("Argumen --run-identity wajib untuk push promosi");
+    const expectedStatusId = requireArg(args, "expected-status-id");
+    const expectedPublisherUserId = requireArg(args, "expected-publisher-user-id");
+    const expectedTargetUrl = `https://github.com/${summary.repository}/actions/runs/${String(summary.runId)}/attempts/${String(summary.runAttempt)}`;
+    await verifyNightlyStatus({
+      token: requireString(process.env["GH_TOKEN"], "GH_TOKEN"),
+      apiUrl: optionalArg(args, "api-url") ?? "https://api.github.com",
+      repository: summary.repository,
+      candidateSha: summary.targetMainSha,
+      expectedStatusId,
+      expectedPublisherUserId,
+      expectedTargetUrl,
+    });
     const remote = optionalArg(args, "push-remote") ?? "origin";
     const hookDir = optionalArg(args, "hook-dir") ?? defaultHookDir;
     if (!existsSync(resolve(hookDir, "pre-push"))) {
@@ -825,10 +839,8 @@ function main(): void {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try {
-    main();
-  } catch (error: unknown) {
+  main().catch((error: unknown) => {
     console.error(`[promotion-gate] ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
-  }
+  });
 }
