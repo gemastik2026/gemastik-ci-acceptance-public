@@ -647,6 +647,7 @@ void test("Preflight menolak karantina, disk kurang, GPU sibuk, docker non-rootl
     const busyGpu = createAdapter(config, env, {
       ...okDeps,
       gpuProbe: () => "1, GPU-bbbb, NVIDIA GeForce RTX, 24576, 24576, 10",
+      gpuWaitTimeoutMs: 0,
     });
     const gpuResult = await busyGpu.supervisor.preflight({
       config,
@@ -655,6 +656,31 @@ void test("Preflight menolak karantina, disk kurang, GPU sibuk, docker non-rootl
     });
     assert.equal(gpuResult.ok, false);
     assert.ok(gpuResult.errors.some((entry) => /GPU/i.test(entry)));
+
+    let gpuProbeCount = 0;
+    let gpuClock = 0;
+    const recoveringGpu = createAdapter(config, env, {
+      ...okDeps,
+      gpuProbe: () => {
+        gpuProbeCount += 1;
+        return gpuProbeCount === 1
+          ? "1, GPU-bbbb, NVIDIA GeForce RTX, 24576, 24576, 10"
+          : "1, GPU-bbbb, NVIDIA GeForce RTX, 24576, 0, 24576";
+      },
+      gpuWaitTimeoutMs: 60_000,
+      gpuPollIntervalMs: 1_000,
+      gpuSleep: (milliseconds) => {
+        gpuClock += milliseconds;
+      },
+      gpuNow: () => gpuClock,
+    });
+    const recoveringResult = await recoveringGpu.supervisor.preflight({
+      config,
+      request: parseProvision(),
+      now: NOW,
+    });
+    assert.deepEqual(recoveringResult, { ok: true, errors: [] });
+    assert.equal(gpuProbeCount, 2);
 
     const noGpu = createAdapter(config, env, { ...okDeps, gpuProbe: () => "" });
     const noGpuResult = await noGpu.supervisor.preflight({

@@ -40,6 +40,7 @@ import { BrokerError } from "./broker-request.ts";
 import { ensureCacheCapacity } from "./cache.ts";
 import type { DiskSpaceProbe } from "./cache.ts";
 import {
+  HOST_GPU_WAIT_TIMEOUT_MS,
   HOST_MIN_GPU_FREE_MEMORY_MIB,
   assertHostWorkerRunKey,
   hostWorkerPaths,
@@ -132,6 +133,10 @@ export interface HostAdapterDependencies {
   diskProbe?: DiskSpaceProbe | undefined;
   gpuProbe?: (() => string) | undefined;
   minGpuFreeMemoryMiB?: number | undefined;
+  gpuWaitTimeoutMs?: number | undefined;
+  gpuPollIntervalMs?: number | undefined;
+  gpuSleep?: ((milliseconds: number) => void) | undefined;
+  gpuNow?: (() => number) | undefined;
   commandRunner?: CommandRunner | undefined;
   spawnImpl?: WorkerSpawn | undefined;
   workerScriptPath?: string | undefined;
@@ -315,13 +320,11 @@ function createPreflight(
       const gpu = waitForGpuAvailability({
         requiredDeviceIds: config.gpuDevices,
         minFreeMemoryMiB: dependencies.minGpuFreeMemoryMiB ?? HOST_MIN_GPU_FREE_MEMORY_MIB,
-        waitTimeoutMs: 0,
-        pollIntervalMs: 1_000,
+        waitTimeoutMs: dependencies.gpuWaitTimeoutMs ?? HOST_GPU_WAIT_TIMEOUT_MS,
+        pollIntervalMs: dependencies.gpuPollIntervalMs ?? 5_000,
         ...(dependencies.gpuProbe ? { probe: dependencies.gpuProbe } : {}),
-        sleep: () => {
-          void 0;
-        },
-        now: () => Date.now(),
+        ...(dependencies.gpuSleep ? { sleep: dependencies.gpuSleep } : {}),
+        now: dependencies.gpuNow ?? (() => Date.now()),
       });
       if (!gpu.ok) errors.push(gpu.reason ?? "GPU yang diminta tidak tersedia");
     } catch (error) {
