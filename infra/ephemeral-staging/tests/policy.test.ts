@@ -422,6 +422,41 @@ void test("verifyRunEvidence mensyaratkan cakupan target, pemeriksaan, model, sa
       }),
     /Trivy/,
   );
+  const heavyTarget = "systems/ai-plane/mineru/Dockerfile|final|linux/amd64";
+  const heavyEntry = {
+    ...firstBuild,
+    target: heavyTarget,
+    trivyPassed: false,
+    trivyStatus: "skipped-heavy",
+    trivyReason: "target berat dikecualikan dari Trivy",
+    trivyRecordedAt: new Date().toISOString(),
+  };
+  const heavyCoverage = verifyBuildCoverage({
+    expectedTargets: [heavyTarget],
+    actualTargets: [heavyEntry],
+  });
+  assert.equal(heavyCoverage.length, 1);
+  assert.throws(
+    () =>
+      verifyBuildCoverage({
+        expectedTargets: ["target-a"],
+        actualTargets: [{ ...heavyEntry, target: "target-a" }],
+      }),
+    /allowlist/,
+  );
+  assert.throws(
+    () =>
+      verifyBuildCoverage({
+        expectedTargets: [heavyTarget],
+        actualTargets: [{ ...heavyEntry, trivyPassed: true }],
+      }),
+    /tidak boleh diklaim lulus/,
+  );
+  const heavyEvidence = validStagingEvidence({
+    build: { expectedTargets: [heavyTarget], actual: [heavyEntry] },
+  });
+  const heavyVerified = verifyRunEvidence(heavyEvidence, expected, config);
+  assert.deepEqual(heavyVerified.trivyExclusions, [heavyTarget]);
   assert.throws(
     () =>
       verifyCheckResults({

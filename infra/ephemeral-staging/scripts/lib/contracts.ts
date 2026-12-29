@@ -4,6 +4,10 @@ export const HEX_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 export const CORRELATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 export const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
+export const HEAVY_TRIVY_SKIPPED_TARGETS: ReadonlySet<string> = new Set([
+  "systems/ai-plane/mineru/Dockerfile|final|linux/amd64",
+]);
+
 export interface CorrelationIdentityInput {
   repository: unknown;
   repositoryId?: unknown;

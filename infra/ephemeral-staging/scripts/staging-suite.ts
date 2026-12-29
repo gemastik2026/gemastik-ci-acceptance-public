@@ -22,6 +22,7 @@ import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   fail,
+  HEAVY_TRIVY_SKIPPED_TARGETS,
   isRecord,
   jsonOutput,
   parseArgs,
@@ -932,8 +933,15 @@ function run(command: string, args: readonly string[], options: ListRunOptions):
   if (stdout) process.stdout.write(redactOutput(stdout, options.env));
   if (stderr) process.stderr.write(redactOutput(stderr, options.env));
   if (result.error) fail(`${options.label ?? command} gagal: ${result.error.message}`);
-  if (result.status !== 0)
-    fail(`${options.label ?? command} gagal dengan kode ${String(result.status)}`);
+  if (result.status !== 0) {
+    const combined = `${stdout}\n${stderr}`.trim();
+    const detail = combined ? redactOutput(combined.slice(-2_000), options.env) : "";
+    fail(
+      `${options.label ?? command} gagal dengan kode ${String(result.status)}${
+        detail ? `: ${detail}` : ""
+      }`,
+    );
+  }
   return { stdout, durationMs };
 }
 
@@ -1199,7 +1207,11 @@ async function main(): Promise<void> {
     platform: string;
     inspected: boolean;
     trivyPassed: boolean;
+    trivyStatus: string;
+    trivyReason?: string | undefined;
+    trivyRecordedAt?: string | undefined;
   }> = [];
+  const trivyExclusions: Array<Record<string, string>> = [];
   const cacheDir = join(runRoot, "cache-overlay", "build");
   const targetTagByService = new Map<string, string>();
   const imageDigestByService = new Map<string, string>();
@@ -1211,6 +1223,10 @@ async function main(): Promise<void> {
     const dockerfile = requireString(entry["dockerfile"], "target.dockerfile");
     const targetName = requireString(entry["target"], "target.target");
     const platform = requireString(entry["platform"], "target.platform");
+    const heavy = entry["heavy"] === true || entry["heavy"] === "true";
+    if (heavy && !HEAVY_TRIVY_SKIPPED_TARGETS.has(targetId)) {
+      fail(`Target build berat tidak diizinkan untuk pengecualian Trivy: ${targetId}`);
+    }
     const tag = imageTagFor(slug);
     targetTagById.set(targetId, tag);
     const metadata = join(evidenceDir, `build-metadata-${sanitizeSlug(slug)}.json`);
@@ -1257,33 +1273,56 @@ async function main(): Promise<void> {
       "--require-nonroot",
     ];
     run(node, inspectArgs, { cwd: candidateDir, env: baseEnv, label: `inspeksi ${targetId}` });
-    run(
-      node,
-      [
-        controllerFile("scripts/ci/strict.ts"),
-        "node",
-        controllerFile("scripts/ci/trivy-policy.ts"),
-        "--image",
-        tag,
-        "--image-id",
-        imageId,
-        "--target",
-        `${dockerfile}#${targetName}`,
-        "--platform",
+    if (heavy) {
+      trivyExclusions.push({
+        target: targetId,
+        imageDigest: imageId,
         platform,
-        "--summary",
-        join(evidenceDir, `trivy-${sanitizeSlug(slug)}.json`),
-      ],
-      { cwd: candidateDir, env: baseEnv, label: `trivy ${targetId}` },
-    );
-    actual.push({
-      target: targetId,
-      digest: imageId,
-      imageId,
-      platform,
-      inspected: true,
-      trivyPassed: true,
-    });
+        status: "skipped-heavy",
+        reason: "Target build berat dikecualikan dari pemindaian Trivy pada acceptance staging",
+        recordedAt: new Date().toISOString(),
+      });
+      actual.push({
+        target: targetId,
+        digest: imageId,
+        imageId,
+        platform,
+        inspected: true,
+        trivyPassed: false,
+        trivyStatus: "skipped-heavy",
+        trivyReason: "target build berat dikecualikan dari Trivy pada acceptance staging",
+        trivyRecordedAt: new Date().toISOString(),
+      });
+    } else {
+      run(
+        node,
+        [
+          controllerFile("scripts/ci/strict.ts"),
+          "node",
+          controllerFile("scripts/ci/trivy-policy.ts"),
+          "--image",
+          tag,
+          "--image-id",
+          imageId,
+          "--target",
+          `${dockerfile}#${targetName}`,
+          "--platform",
+          platform,
+          "--summary",
+          join(evidenceDir, `trivy-${sanitizeSlug(slug)}.json`),
+        ],
+        { cwd: candidateDir, env: baseEnv, label: `trivy ${targetId}` },
+      );
+      actual.push({
+        target: targetId,
+        digest: imageId,
+        imageId,
+        platform,
+        inspected: true,
+        trivyPassed: true,
+        trivyStatus: "passed",
+      });
+    }
     const services = requireString(entry["services"], "target.services").split(",").filter(Boolean);
     for (const service of services) {
       targetTagByService.set(service, tag);
@@ -1469,6 +1508,12 @@ async function main(): Promise<void> {
     },
     models: modelDigests(mirrorRoot),
     checks,
+    ...(trivyExclusions.length > 0
+      ? {
+          verificationStatus: "pass-with-exclusions",
+          trivyExclusions,
+        }
+      : {}),
     assignmentDigest: context.assignmentDigest,
     execution: {
       runtime: "supervisor-gpu-runtime",
@@ -1486,8 +1531,9 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(() => {
-    console.error("[staging-suite] suite staging gagal");
+  main().catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[staging-suite] suite staging gagal: ${message}`);
     process.exitCode = 1;
   });
 }

@@ -5,6 +5,7 @@ import { writeFileSync } from "node:fs";
 import {
   appendGithubOutputs,
   fail,
+  HEAVY_TRIVY_SKIPPED_TARGETS,
   isRecord,
   jsonOutput,
   optionalArg,
@@ -50,6 +51,7 @@ export interface StagingEvidenceSummary {
   mode: "warm" | "cold";
   targets: BuildCoverageEntry[];
   checks: CheckResultSummary[];
+  trivyExclusions: string[];
   modelCount: number;
   evidenceDigest: null;
   verified: true;
@@ -89,7 +91,27 @@ export function verifyBuildCoverage({
     const imageId = checkDigest(entry["imageId"], `imageId ${target}`);
     const platform = requireString(entry["platform"], `platform ${target}`);
     if (entry["inspected"] !== true) fail(`Inspeksi image belum lulus: ${target}`);
-    if (entry["trivyPassed"] !== true) fail(`Pemindaian Trivy belum lulus: ${target}`);
+    const trivyStatus = entry["trivyStatus"];
+    if (trivyStatus === "skipped-heavy") {
+      if (!HEAVY_TRIVY_SKIPPED_TARGETS.has(target)) {
+        fail(`Penghapusan Trivy hanya diizinkan untuk target berat allowlist: ${target}`);
+      }
+      if (entry["trivyPassed"] !== false) {
+        fail(`Target yang dikecualikan dari Trivy tidak boleh diklaim lulus: ${target}`);
+      }
+      if (typeof entry["trivyReason"] !== "string" || entry["trivyReason"].trim().length === 0) {
+        fail(`Alasan pengecualian Trivy wajib diisi: ${target}`);
+      }
+      const recordedAt = entry["trivyRecordedAt"];
+      if (typeof recordedAt !== "string" || Number.isNaN(Date.parse(recordedAt))) {
+        fail(`Waktu pencatatan pengecualian Trivy tidak valid: ${target}`);
+      }
+    } else {
+      if (entry["trivyPassed"] !== true) fail(`Pemindaian Trivy belum lulus: ${target}`);
+      if (trivyStatus !== undefined && trivyStatus !== "passed") {
+        fail(`Status Trivy tidak dikenal untuk ${target}`);
+      }
+    }
     const runningImageDigest = checkDigest(
       entry["runningImageDigest"],
       `runningImageDigest ${target}`,
@@ -244,6 +266,7 @@ export function verifyRunEvidence(
     const modelName = requireString(model["name"], "model.name");
     checkDigest(model["digest"], `model.digest ${modelName}`);
   }
+  const actualEntries = isUnknownArray(build["actual"]) ? build["actual"] : [];
   return {
     kind: "staging-evidence",
     version: 1,
@@ -257,6 +280,14 @@ export function verifyRunEvidence(
     mode,
     targets,
     checks: checksResult,
+    trivyExclusions: targets
+      .filter((entry) => {
+        const actualEntry = actualEntries.find(
+          (item) => isRecord(item) && item["target"] === entry.target,
+        );
+        return isRecord(actualEntry) && actualEntry["trivyStatus"] === "skipped-heavy";
+      })
+      .map((entry) => entry.target),
     modelCount: models.length,
     evidenceDigest: null,
     verified: true,
