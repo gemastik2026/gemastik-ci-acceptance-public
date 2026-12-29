@@ -83,7 +83,8 @@ import {
 
 export const HOST_WORKER_RESULT_SCHEMA_VERSION = 1;
 export const HOST_WORKER_SUITE_TIMEOUT_MS = 160 * 60 * 1000;
-export const HOST_MIN_GPU_FREE_MEMORY_MIB = 1024;
+export const HOST_MIN_GPU_FREE_MEMORY_MIB = 10 * 1024;
+export const HOST_GPU_WAIT_TIMEOUT_MS = 6 * 60 * 1000;
 export const RUNTIME_GID_ENV = "GEMASTIK_RUNTIME_GID";
 export const RUNTIME_UID_ENV = "GEMASTIK_RUNTIME_UID";
 export const HOST_WORKER_RESULT_FILE = "worker-result.json";
@@ -271,6 +272,7 @@ export interface HostWorkerDependencies {
   commandRunner?: typeof defaultCommandRunner | undefined;
   gpuProbe?: (() => string) | undefined;
   minGpuFreeMemoryMiB?: number | undefined;
+  gpuWaitTimeoutMs?: number | undefined;
   pollIntervalMs?: number | undefined;
   requestTimeoutMs?: number | undefined;
   stateWaitTimeoutMs?: number | undefined;
@@ -1411,6 +1413,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       gpu: {
         requiredDeviceIds: config.gpuDevices,
         minFreeMemoryMiB: deps.minGpuFreeMemoryMiB ?? HOST_MIN_GPU_FREE_MEMORY_MIB,
+        waitTimeoutMs: deps.gpuWaitTimeoutMs ?? HOST_GPU_WAIT_TIMEOUT_MS,
         ...(deps.gpuProbe ? { probe: deps.gpuProbe } : {}),
       },
       repoRoot: paths.candidateStageDir,
