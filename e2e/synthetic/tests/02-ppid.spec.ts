@@ -3,6 +3,7 @@ import {
   config,
   isRecord,
   isUnknownArray,
+  openGovAgent,
   readState,
   responseJson,
   updateState,
@@ -23,11 +24,7 @@ test("PPID: warga mengonfirmasi permohonan melalui chat, petugas memproses, warg
   citizenPage.on("pageerror", (error) => pageErrors.push(error.message));
   try {
     await citizenPage.goto(cfg.platformWebUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    await citizenPage
-      .getByRole("button", { name: /buka percakapan gov-agent/i })
-      .first()
-      .click();
-    await citizenPage.getByRole("dialog", { name: /gov-agent/i }).waitFor({ timeout: 30_000 });
+    await openGovAgent(citizenPage);
     const composer = citizenPage.getByLabel("Ketik pertanyaan Anda");
     await composer.waitFor({ timeout: 30_000 });
     await composer.fill("Saya ingin mengajukan permohonan informasi ke PPID");

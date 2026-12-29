@@ -4,6 +4,7 @@ import {
   isRecord,
   isUnknownArray,
   loginPlatform,
+  openGovAgent,
   platformRequest,
   responseJson,
   updateState,
@@ -180,11 +181,7 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
   const citizenPage = await citizenContext.newPage();
   try {
     await citizenPage.goto(cfg.platformWebUrl, { waitUntil: "domcontentloaded", timeout: 60_000 });
-    await citizenPage
-      .getByRole("button", { name: /buka percakapan gov-agent/i })
-      .first()
-      .click();
-    await citizenPage.getByRole("dialog", { name: /gov-agent/i }).waitFor({ timeout: 30_000 });
+    await openGovAgent(citizenPage);
     const composer = citizenPage.getByLabel("Ketik pertanyaan Anda");
     await composer.waitFor({ timeout: 30_000 });
     await composer.fill(`Apa isi berita kendali sintetis dengan penanda ${token}?`);
