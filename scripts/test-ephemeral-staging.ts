@@ -836,6 +836,8 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     const ollamaMapped = readFileSync(mapped.overrideFiles["ollama"] ?? "", "utf8");
     assert.ok(!ollamaMapped.includes("gemastik-ci-platform-api"));
     assert.ok(ollamaMapped.includes("${MODEL_CACHE_ROOT}:/models:ro"));
+    assert.ok(ollamaMapped.includes("runtime: nvidia"));
+    assert.ok(ollamaMapped.includes('device_ids: ["1"]'));
     const plan: unknown = JSON.parse(
       readFileSync(path.join(paths.configDir, "compose-plan.json"), "utf8"),
     );
