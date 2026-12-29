@@ -94,6 +94,29 @@ export const HOST_WORKER_LOCK_FILE = "worker.lock";
 export const HOST_WORKER_PID_FILE = "worker.pid";
 export const GUEST_RESULT_SCHEMA_VERSION = 1;
 
+function persistStagingDiagnostics(options: {
+  sourceRunRoot: string;
+  stateRunDir: string;
+  secrets: string[];
+}): void {
+  try {
+    const source = path.join(options.sourceRunRoot, "logs");
+    const destination = path.join(options.stateRunDir, "diagnostics");
+    ensureDir(destination, 0o700);
+    for (const name of ["staging-suite-error.log", "compose-failure.log", "vram.log"]) {
+      const file = path.join(source, name);
+      if (!existsSync(file)) continue;
+      const sanitized = sanitizeDiagnosticText(readFileSync(file, "utf8"), {
+        secrets: options.secrets,
+        maxLength: 128 * 1024,
+      });
+      atomicWriteFile(safeJoin(destination, name), sanitized, { mode: 0o600 });
+    }
+  } catch {
+    void 0;
+  }
+}
+
 const RUN_KEY_PATTERN = /^[1-9][0-9]*-[1-9][0-9]*$/;
 const APP_CREDENTIALS_DEFAULT_PATH = "/etc/gemastik-ephemeral/verifier-app.json";
 
@@ -1462,6 +1485,17 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       timeoutMs: HOST_WORKER_SUITE_TIMEOUT_MS,
     });
     checks = outcome.checks.map((entry) => ({ name: entry.name, result: entry.result }));
+    if (
+      outcome.error ||
+      checks.length === 0 ||
+      checks.some((entry) => entry.result !== "success")
+    ) {
+      persistStagingDiagnostics({
+        sourceRunRoot: provisioned.paths.runRoot,
+        stateRunDir: paths.runDir,
+        secrets: [tokenForSanitize, options.signingKey].filter((entry) => entry.length > 0),
+      });
+    }
     if (outcome.error) throw new BrokerError(outcome.error);
     if (checks.length === 0 || checks.some((entry) => entry.result !== "success")) {
       const failed = checks.filter((entry) => entry.result !== "success");

@@ -893,6 +893,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       main.includes("POSTGRES_DATABASE: ${LIGHTRAG_POSTGRES_DB:?LIGHTRAG_POSTGRES_DB wajib}"),
     );
     assert.equal(main.match(/ALLOW_LOCAL_WEBHOOKS: "true"/g)?.length, 2);
+    assert.equal(main.match(/psql -h 127\.0\.0\.1 -p 5432/g)?.length, 4);
     assert.ok(main.includes("tmpfs: !override"));
     assert.ok(main.includes("/usr/src/app/systems/platform/web/.next/cache:size=128m,mode=1777"));
     assert.ok(main.includes("extra_hosts: !override"));
