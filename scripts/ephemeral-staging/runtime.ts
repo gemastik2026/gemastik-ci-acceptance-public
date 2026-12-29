@@ -1653,6 +1653,7 @@ export function verifyGpuIdentity(
 export interface CleanupAdapter {
   removeComposeProject?(name: string, metadata?: Record<string, unknown>): boolean;
   removeContainer?(name: string): boolean;
+  removeRunImages?(runKey: string): { removed: string[]; residue: string[] };
   removeBuilder?(name: string): boolean;
   removeImage?(reference: string): boolean;
   removeNetwork?(name: string): boolean;
@@ -2805,7 +2806,40 @@ export function createDockerCleanupAdapter(
       const result = runner.run("docker", args, { cwd, timeoutMs: 180_000 });
       return result.status === 0;
     },
-    removeContainer: (name) => run(["rm", "-f", name]),
+    removeContainer: (name) => run(["rm", "-f", "-v", name]),
+    removeRunImages: (runKey) => {
+      const removed: string[] = [];
+      const residue: string[] = [];
+      const listed = runner.run("docker", ["images", "--format", "{{.Repository}}:{{.Tag}}"], {
+        timeoutMs: 30_000,
+      });
+      if (listed.status !== 0) {
+        return {
+          removed,
+          residue: [`image-list:${(listed.stderr || listed.stdout || "gagal").trim().slice(-500)}`],
+        };
+      }
+      const pattern = new RegExp(
+        `^gemastik-ci-[A-Za-z0-9_.-]+:${runKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{40}$`,
+      );
+      for (const reference of listed.stdout
+        .split(/\r?\n/)
+        .map((entry) => entry.trim())
+        .filter(Boolean)) {
+        if (!pattern.test(reference)) continue;
+        const result = runner.run("docker", ["image", "rm", "-f", reference], {
+          timeoutMs: 120_000,
+        });
+        if (result.status === 0) {
+          removed.push(reference);
+        } else {
+          residue.push(
+            `image:${reference}:${(result.stderr || result.stdout || "gagal").trim().slice(-500)}`,
+          );
+        }
+      }
+      return { removed, residue };
+    },
     removeBuilder: (name) => run(["buildx", "rm", name]),
     removeImage: (reference) => run(["image", "rm", "-f", reference]),
     removeNetwork: (name) => run(["network", "rm", name]),

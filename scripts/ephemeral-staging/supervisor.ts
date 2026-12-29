@@ -1071,7 +1071,13 @@ export function sanitizeDiagnosticText(
   }
   const maxLength = options.maxLength ?? 64 * 1024;
   if (sanitized.length > maxLength) {
-    sanitized = `${sanitized.slice(0, maxLength)}\n...[dipotong]`;
+    const marker = "\n...[dipotong]...\n";
+    const budget = Math.max(0, maxLength - marker.length);
+    const headLength = Math.min(Math.floor(budget / 3), 1_200);
+    const tailLength = budget - headLength;
+    sanitized = `${sanitized.slice(0, headLength)}${marker}${
+      tailLength > 0 ? sanitized.slice(-tailLength) : ""
+    }`;
   }
   return sanitized;
 }
@@ -1221,11 +1227,12 @@ export function runTrustedStagingSuite(options: TrustedStagingSuiteOptions): Sup
     },
   );
   if (result.error || result.status !== 0) {
+    const combinedOutput = [result.stdout, result.stderr].join("\n").trim();
     return {
       checks: [{ name: "staging-suite", result: "failure" }],
       error: sanitizeDiagnosticText(
         result.error ??
-          `suite staging gagal (kode ${String(result.status ?? "unknown")}): ${result.stderr || result.stdout}`,
+          `suite staging gagal (kode ${String(result.status ?? "unknown")}): ${combinedOutput}`,
       ),
     };
   }

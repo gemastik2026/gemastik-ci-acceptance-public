@@ -1013,6 +1013,37 @@ void test("Cleanup adapter memakai hook VM/JIT dan menolak menghapus path terlin
     assert.equal(adapter.resourceExists?.("vm", "vm-1"), true);
     assert.equal(createDockerCleanupAdapter().removeVm?.("vm-1"), false);
     assert.equal(createDockerCleanupAdapter().removeJitRunner?.("77"), false);
+    const imageCalls: string[] = [];
+    const imageAdapter = createDockerCleanupAdapter({
+      runner: {
+        run(command, args) {
+          imageCalls.push(`${command} ${args.join(" ")}`);
+          if (args[0] === "images") {
+            return {
+              status: 0,
+              stdout: [
+                `gemastik-ci-platform-api:501-1-${"a".repeat(40)}`,
+                "postgres:17-alpine",
+                `gemastik-ci-platform-api:lain-1-${"b".repeat(40)}`,
+              ].join("\n"),
+              stderr: "",
+            };
+          }
+          if (args[0] === "image" && args[1] === "rm") {
+            return { status: 0, stdout: "Deleted", stderr: "" };
+          }
+          return { status: 1, stdout: "", stderr: "tidak diharapkan" };
+        },
+      },
+    });
+    const imageCleanup = imageAdapter.removeRunImages?.("501-1");
+    assert.ok(imageCleanup);
+    assert.deepEqual(imageCleanup.removed, [`gemastik-ci-platform-api:501-1-${"a".repeat(40)}`]);
+    assert.deepEqual(imageCleanup.residue, []);
+    assert.equal(
+      imageCalls.some((entry) => entry.includes("postgres:17-alpine")),
+      false,
+    );
 
     const stateRoot = path.join(root, "state");
     const workRoot = path.join(root, "runs");
@@ -1361,6 +1392,11 @@ void test("Diagnostik disanitasi dari rahasia, token, dan cookie", () => {
     const stored = readFileSync(logFile, "utf8");
     assert.equal(stored.includes("SUPER-SECRET"), false);
     assert.equal(stored.includes("rahasia123"), false);
+    const long = `AWAL-${"x".repeat(10_000)}-AKHIR`;
+    const shortened = sanitizeDiagnosticText(long, { maxLength: 4_000 });
+    assert.ok(shortened.includes("AWAL-"));
+    assert.ok(shortened.includes("-AKHIR"));
+    assert.ok(shortened.length <= 4_000);
   });
 });
 

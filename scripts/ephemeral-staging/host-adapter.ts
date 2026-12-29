@@ -1146,6 +1146,19 @@ function createCleanup(
       }
     }
 
+    if (typeof adapter.removeRunImages === "function") {
+      try {
+        const imageCleanup = adapter.removeRunImages(runKey);
+        for (const reference of imageCleanup.removed) {
+          addResource(discovered, discoveredSeen, "image", reference);
+          addResource(removed, removedSeen, "image", reference);
+        }
+        for (const entry of imageCleanup.residue) pushResidue(entry);
+      } catch (error) {
+        pushResidue(`image-cleanup:${errorMessage(error)}`);
+      }
+    }
+
     if (existsSync(paths.candidateStageDir)) {
       if (
         pathInside(paths.runDir, paths.candidateStageDir) &&
