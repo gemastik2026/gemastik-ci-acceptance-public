@@ -172,7 +172,7 @@ menunjuk source kandidat `S`. Startup Compose staging memeriksa ulang
 kapasitas VRAM GPU runtime dan mengulang sekali setelah cleanup hanya untuk
 kegagalan alokasi VRAM yang terdeteksi. Healthcheck PostgreSQL staging
 memverifikasi koneksi TCP terautentikasi, dan diagnostik kegagalan disanitasi
-serta disimpan di direktori state run sebelum cleanup. Preflight broker menunggu GPU terbatas sebelum menolak, dan kegagalan provisioning membersihkan runner JIT yatim lalu membatalkan run. Supervisor SSH memakai akun `gemastik-sv`
+serta disimpan di direktori state run sebelum cleanup. Preflight broker menunggu GPU terbatas sebelum menolak, kegagalan provisioning membersihkan runner JIT yatim lalu membatalkan run, dan verifier promosi memakai daftar job wajib kontrak sambil menerima job tambahan berstatus `skipped`. Supervisor SSH memakai akun `gemastik-sv`
 dengan forced command, sedangkan runtime GPU memakai Docker rootless terpisah
 pada socket Unix `gemastik-rt`. Relay egress dan hasil dipasang dari
 `infra/ephemeral-staging/relays/` ke `/opt/gemastik-ephemeral/relays/` dan
