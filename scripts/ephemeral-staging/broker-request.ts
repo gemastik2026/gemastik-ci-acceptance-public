@@ -146,7 +146,7 @@ function requireJitConfig(value: unknown): string {
   return text;
 }
 
-function parseRunnerNonce(value: unknown, runKey: string, jobId: number): string {
+function parseRunnerNonce(value: unknown, runKey: string): string {
   const label = requirePattern(value, RUNNER_LABEL_PATTERN, "runnerLabel");
   const prefix = `gemastik-ephemeral-${runKey}-`;
   if (!label.startsWith(prefix)) {
@@ -156,14 +156,11 @@ function parseRunnerNonce(value: unknown, runKey: string, jobId: number): string
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(nonce)) {
     fail("runnerLabel harus memuat nonce unik 8-64 karakter");
   }
-  if (!nonce.startsWith(`${String(jobId)}-`)) {
-    fail("runnerLabel harus memuat jobId staging");
-  }
   return nonce;
 }
 
-export function runnerNonceFromLabel(runnerLabel: string, runKey: string, jobId: number): string {
-  return parseRunnerNonce(runnerLabel, runKey, jobId);
+export function runnerNonceFromLabel(runnerLabel: string, runKey: string): string {
+  return parseRunnerNonce(runnerLabel, runKey);
 }
 
 function parseIdentity(record: Record<string, unknown>): BrokerIdentity {
@@ -212,7 +209,6 @@ function parseIdentity(record: Record<string, unknown>): BrokerIdentity {
 function parseCommon(
   record: Record<string, unknown>,
   expectedAction: BrokerAction | undefined,
-  labelJobId?: number,
 ): { identity: BrokerIdentity; jobId: number; runnerId: number; runnerLabel: string } {
   if (record["schemaVersion"] !== 1) fail("schemaVersion wajib 1");
   const action = requireString(record["action"], "action");
@@ -231,7 +227,7 @@ function parseCommon(
   const jobId = requirePositiveInteger(record["jobId"], "jobId");
   const runnerId = requirePositiveInteger(record["runnerId"], "runnerId");
   const runnerLabel = requireString(record["runnerLabel"], "runnerLabel");
-  parseRunnerNonce(runnerLabel, identity.runKey, labelJobId ?? jobId);
+  parseRunnerNonce(runnerLabel, identity.runKey);
   return { identity, jobId, runnerId, runnerLabel };
 }
 
@@ -418,7 +414,7 @@ export function parseBrokerRequestText(
     "Permintaan finalize",
   );
   const stagingJobId = requirePositiveInteger(record["stagingJobId"], "stagingJobId");
-  const common = parseCommon(record, "finalize", stagingJobId);
+  const common = parseCommon(record, "finalize");
   return {
     schemaVersion: 1,
     action: "finalize",

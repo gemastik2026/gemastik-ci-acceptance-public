@@ -64,7 +64,7 @@ const STAGING_JOB_ID = 5001;
 const CLEANUP_JOB_ID = 6002;
 const RUNNER_ID = 77;
 const RUN_KEY = `${String(RUN_ID)}-${String(RUN_ATTEMPT)}`;
-const RUNNER_NONCE = `${String(STAGING_JOB_ID)}-abcdef123456`;
+const RUNNER_NONCE = `run-${String(RUN_ID)}-${String(RUN_ATTEMPT)}`;
 const RUNNER_LABEL = `gemastik-ephemeral-${RUN_KEY}-${RUNNER_NONCE}`;
 const CORRELATION_ID = "corr-1001-1";
 const SIGNING_KEY = "kunci-penandatangan-broker-uji";
@@ -74,7 +74,7 @@ function runKeyFor(runId: number): string {
 }
 
 function runnerLabelFor(runId: number): string {
-  return `gemastik-ephemeral-${String(runId)}-1-${String(STAGING_JOB_ID)}-abcdef123456`;
+  return `gemastik-ephemeral-${String(runId)}-1-run-${String(runId)}-1`;
 }
 
 function bufferStream(chunks: readonly Buffer[]): AsyncIterable<Buffer, undefined> {
@@ -443,7 +443,11 @@ void test("Parser permintaan broker membaca satu kali dan menolak kontrak yang m
     requestBindingDigest(provision),
     requestBindingDigest(parseProvision({ candidateSha: SHA_MAIN })),
   );
-  assert.equal(runnerNonceFromLabel(RUNNER_LABEL, RUN_KEY, STAGING_JOB_ID), RUNNER_NONCE);
+  assert.equal(runnerNonceFromLabel(RUNNER_LABEL, RUN_KEY), RUNNER_NONCE);
+  assert.equal(
+    parseBrokerRequestText(JSON.stringify(provisionPayload({ jobId: 7007 })), "provision").jobId,
+    7007,
+  );
 
   const invalidCases: Array<{
     name: string;
@@ -496,10 +500,10 @@ void test("Parser permintaan broker membaca satu kali dan menolak kontrak yang m
       action: "provision",
     },
     {
-      name: "label job salah",
+      name: "label runKey salah",
       text: JSON.stringify(
         provisionPayload({
-          runnerLabel: `gemastik-ephemeral-${RUN_KEY}-9999-abcdef123456`,
+          runnerLabel: `gemastik-ephemeral-9999-1-${RUNNER_NONCE}`,
         }),
       ),
       action: "provision",
@@ -510,10 +514,10 @@ void test("Parser permintaan broker membaca satu kali dan menolak kontrak yang m
       action: "launch-jit-runner",
     },
     {
-      name: "finalize label cleanup",
+      name: "finalize nonce pendek",
       text: JSON.stringify(
         finalizePayload({
-          runnerLabel: `gemastik-ephemeral-${RUN_KEY}-${String(CLEANUP_JOB_ID)}-abcdef123456`,
+          runnerLabel: `gemastik-ephemeral-${RUN_KEY}-pendek`,
         }),
       ),
       action: "finalize",

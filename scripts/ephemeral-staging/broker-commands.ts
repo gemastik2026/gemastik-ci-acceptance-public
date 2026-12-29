@@ -271,7 +271,7 @@ export async function launchJitRunner(
     fail("VM penerima atau supervisor sudah tercatat untuk run ini");
   }
 
-  const nonce = runnerNonceFromLabel(request.runnerLabel, request.runKey, request.jobId);
+  const nonce = runnerNonceFromLabel(request.runnerLabel, request.runKey);
   const receiverVm = buildJitReceiverVmSpec({
     runId: String(request.runId),
     runAttempt: String(request.runAttempt),
