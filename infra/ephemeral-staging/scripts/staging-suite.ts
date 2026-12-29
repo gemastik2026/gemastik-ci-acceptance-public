@@ -1,6 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { createSocket } from "node:dgram";
-import { createServer, request as httpRequest } from "node:http";
+import { request as httpRequest } from "node:http";
 import {
   chmodSync,
   closeSync,
@@ -478,44 +477,15 @@ function loopbackServiceUrl(
   return `http://127.0.0.1:${String(port)}${pathname}`;
 }
 
-function resolveStagingHostIp(): Promise<string> {
-  return new Promise((resolveIp, rejectIp) => {
-    const socket = createSocket("udp4");
-    const reject = (): void => {
-      socket.close();
-      rejectIp(new Error("Alamat IP host staging tidak dapat ditentukan"));
-    };
-    socket.once("error", reject);
-    socket.connect(53, "1.1.1.1", () => {
-      const ip = socket.address().address;
-      socket.close();
-      const octets = ip.split(".").map(Number);
-      if (
-        octets.length !== 4 ||
-        octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255) ||
-        octets[0] === 0 ||
-        octets[0] === 127
-      ) {
-        rejectIp(new Error("Alamat IP host staging tidak dapat ditentukan"));
-        return;
-      }
-      resolveIp(ip);
-    });
-  });
+function controlledPageUrl(runKey: string): string {
+  return `http://staging-controlled-page/berita-${runKey}`;
 }
 
-interface StagingControlledPageServer {
-  url: string;
-  close: () => Promise<void>;
-}
-
-async function startStagingControlledPageServer(
-  runKey: string,
-  hostIp: string,
-): Promise<StagingControlledPageServer> {
-  const token = `PUBLIK-SINTETIS-${runKey.toUpperCase()}`;
-  const safeRunKey = runKey.replace(/[^A-Za-z0-9_-]/g, "");
+function controlledPageOverrideYaml(options: { runKey: string; image: string }): string {
+  const token = `PUBLIK-SINTETIS-${options.runKey.toUpperCase()}`;
+  const safeRunKey = options.runKey.replace(/[^A-Za-z0-9_-]/g, "");
   const safeToken = token.replace(/[^A-Za-z0-9_-]/g, "");
+  const expectedPath = `/berita-${safeRunKey}`;
   const html = [
     '<!doctype html><html lang="id"><head><meta charset="utf-8" />',
     "<title>Berita Kendali Sintetis " + safeRunKey + "</title>",
@@ -526,29 +496,55 @@ async function startStagingControlledPageServer(
     "<p>Konten ini disajikan oleh server halaman yang dikendalikan tim pengujian.</p>",
     "</main></body></html>",
   ].join("");
-  const server = createServer((_request, response) => {
-    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-    response.end(html);
-  });
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once("error", rejectListen);
-    server.listen(0, "0.0.0.0", () => {
-      resolveListen();
-    });
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    fail("Port halaman terkendali staging tidak tersedia");
-  }
-  return {
-    url: `http://${hostIp}:${String(address.port)}/berita-${runKey}`,
-    close: () =>
-      new Promise<void>((resolveClose) => {
-        server.close(() => {
-          resolveClose();
-        });
-      }),
-  };
+  const serverScript = [
+    "const { createServer } = require('node:http');",
+    `const expectedPath = ${JSON.stringify(expectedPath)};`,
+    `const html = ${JSON.stringify(html)};`,
+    "createServer((request, response) => {",
+    "  const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;",
+    "  if (pathname !== expectedPath) {",
+    "    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });",
+    "    response.end('not found');",
+    "    return;",
+    "  }",
+    "  response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });",
+    "  response.end(html);",
+    "}).listen(80, '0.0.0.0');",
+  ].join("\n");
+  const healthcheckScript = `fetch(${JSON.stringify(`http://127.0.0.1${expectedPath}`)}).then((response)=>{if(!response.ok)throw new Error('HTTP '+response.status);return response.text();}).then((text)=>{if(!text.includes(${JSON.stringify(safeToken)}))throw new Error('token');process.exit(0);}).catch(()=>process.exit(1));`;
+  return [
+    "services:",
+    "  staging-controlled-page:",
+    `    image: ${JSON.stringify(options.image)}`,
+    "    pull_policy: never",
+    "    build: !reset null",
+    '    restart: "no"',
+    '    user: "0:0"',
+    "    read_only: true",
+    "    cap_drop:",
+    "      - ALL",
+    "    cap_add:",
+    "      - NET_BIND_SERVICE",
+    "    security_opt:",
+    '      - "no-new-privileges:true"',
+    "    tmpfs:",
+    '      - "/tmp:size=16m"',
+    `    command: ${JSON.stringify(["node", "-e", serverScript])}`,
+    "    healthcheck:",
+    "      test:",
+    '        - "CMD"',
+    '        - "node"',
+    '        - "-e"',
+    `        - ${JSON.stringify(healthcheckScript)}`,
+    "      interval: 5s",
+    "      timeout: 3s",
+    "      retries: 12",
+    "    labels:",
+    `      gemastik.ephemeral.run: ${JSON.stringify(options.runKey)}`,
+    "    networks: !override",
+    "      - staging-shared",
+    "",
+  ].join("\n");
 }
 
 export interface BuildE2eEnvironmentOptions {
@@ -952,6 +948,7 @@ function writeComposeFailureDiagnostic(options: {
 
 function startStagingCompose(options: {
   runRoot: string;
+  runKey: string;
   baseEnv: NodeJS.ProcessEnv;
   runtimeEnv: Record<string, string>;
   serviceImages: Record<string, string>;
@@ -961,6 +958,14 @@ function startStagingCompose(options: {
   const configDir = join(options.runRoot, "config");
   mkdirSync(configDir, { recursive: true, mode: 0o700 });
   if (!existsSync(plan.envFile)) fail("Env file Compose staging tidak ditemukan");
+  const controlledPageImage = options.serviceImages["platform-web"];
+  if (!controlledPageImage) fail("Image platform-web untuk halaman terkendali tidak tersedia");
+  const controlledPageOverride = join(configDir, "override-controlled-page.yml");
+  writeFileSync(
+    controlledPageOverride,
+    controlledPageOverrideYaml({ runKey: options.runKey, image: controlledPageImage }),
+    { mode: 0o600 },
+  );
   const approvedReadOnlyCacheRoots = [
     options.runtimeEnv["MODEL_CACHE_ROOT"] ?? "",
     plan.repoRoot,
@@ -983,6 +988,7 @@ function startStagingCompose(options: {
       writeFileSync(imageOverrideFile, imageOverride, { mode: 0o600 });
       args.push("-f", imageOverrideFile);
     }
+    if (component.component === "main") args.push("-f", controlledPageOverride);
     const configResult = run("docker", [...args, "config", "--format", "json"], {
       cwd: plan.repoRoot,
       env: options.baseEnv,
@@ -1754,6 +1760,7 @@ async function main(): Promise<void> {
   const serviceImages = Object.fromEntries(targetTagByService);
   const composePlan = startStagingCompose({
     runRoot,
+    runKey,
     baseEnv,
     runtimeEnv,
     serviceImages,
@@ -1843,20 +1850,12 @@ async function main(): Promise<void> {
     ],
     { cwd: mirrorRoot, env: baseEnv, label: "verifikasi model runtime" },
   );
-  const controlledPage = await startStagingControlledPageServer(
-    runKey,
-    await resolveStagingHostIp(),
-  );
-  try {
-    e2eEnv["E2E_CONTROLLED_PAGE_URL"] = controlledPage.url;
-    await runAsync(node, [join(mirrorRoot, "e2e", "synthetic", "run.ts")], {
-      cwd: mirrorRoot,
-      env: e2eEnv,
-      label: "E2E sintetis",
-    });
-  } finally {
-    await controlledPage.close();
-  }
+  e2eEnv["E2E_CONTROLLED_PAGE_URL"] = controlledPageUrl(runKey);
+  await runAsync(node, [join(mirrorRoot, "e2e", "synthetic", "run.ts")], {
+    cwd: mirrorRoot,
+    env: e2eEnv,
+    label: "E2E sintetis",
+  });
   verifyCandidateHead(candidateDir, "HEAD checkout kandidat setelah E2E");
   verifyRunningImages();
   const checkConfig = parseJson(

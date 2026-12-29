@@ -982,6 +982,7 @@ void test("Worker sukses memverifikasi penugasan, menjalankan suite, dan menulis
     assert.match(runtimeEnv, /AI_PLANE_OLLAMA_URL=http:\/\/host\.docker\.internal:11434/);
     assert.match(runtimeEnv, /STAGING_OLLAMA_MODE=host/);
     assert.match(runtimeEnv, /STAGING_OLLAMA_TAGS_URL=http:\/\/127\.0\.0\.1:11434\/api\/tags/);
+    assert.match(runtimeEnv, /PPID_MCP_RATE_LIMIT_PER_MINUTE=1000/);
     assert.doesNotMatch(runtimeEnv, /OLLAMA_HOST_PORT=/);
     const overrideMain = readFileSync(
       path.join(setup.config.workRoot, RUN_KEY, "config", "override-main.yml"),
