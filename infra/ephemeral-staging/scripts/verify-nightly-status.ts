@@ -28,6 +28,10 @@ export interface NightlyStatusExpectation {
   context?: unknown;
 }
 
+function isUnknownArray(value: unknown): value is unknown[] {
+  return Array.isArray(value);
+}
+
 export interface VerifiedNightlyStatus {
   id: number;
   state: "success";
@@ -77,7 +81,7 @@ export async function verifyNightlyStatus(
       fail(`Pemeriksaan status gagal dengan HTTP ${String(response.status)}`);
     }
     const parsed = parseJson(text, "respons status commit");
-    if (!Array.isArray(parsed)) fail("Respons status commit tidak valid");
+    if (!isUnknownArray(parsed)) fail("Respons status commit tidak valid");
     for (const entry of parsed) {
       if (!isRecord(entry)) fail("Entri status commit tidak valid");
       const context = requireString(entry["context"], "status.context");
