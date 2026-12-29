@@ -1060,7 +1060,7 @@ export function generateStagingOverrides(options: {
         `      OLLAMA_MODELS: /models`,
         `      OLLAMA_DEBUG: "0"`,
         `    volumes:`,
-        `      - \${MODEL_CACHE_ROOT}:${options.paths.aiPlaneHome}/models:ro`,
+        `      - \${MODEL_CACHE_ROOT}:/models:ro`,
         `      - ${options.paths.aiPlaneHome}/data/ollama:/root/.ollama`,
         `    tmpfs: ["/tmp:size=1g"]`,
         `    networks: [staging-ollama]`,

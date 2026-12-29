@@ -10,7 +10,9 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -775,6 +777,54 @@ export function prepareRootlessRuntimeAccess(options: {
   }
 }
 
+export function linkStagingModelCache(options: {
+  aiPlaneHome: string;
+  modelCacheRoot: string;
+}): void {
+  if (!path.isAbsolute(options.aiPlaneHome)) {
+    throw new BrokerError("AI_PLANE_HOME wajib berupa path absolut");
+  }
+  if (!path.isAbsolute(options.modelCacheRoot)) {
+    throw new BrokerError("MODEL_CACHE_ROOT wajib berupa path absolut");
+  }
+  const aiPlaneHome = path.resolve(options.aiPlaneHome);
+  const modelCacheRoot = path.resolve(options.modelCacheRoot);
+  if (pathInside(aiPlaneHome, modelCacheRoot) || pathInside(modelCacheRoot, aiPlaneHome)) {
+    throw new BrokerError("Cache model dan AI_PLANE_HOME tidak boleh saling memuat");
+  }
+  const dataDir = path.join(aiPlaneHome, "data");
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const modelsLink = path.join(dataDir, "models");
+  let existing: ReturnType<typeof lstatSync> | null = null;
+  try {
+    existing = lstatSync(modelsLink);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+  if (existing !== null) {
+    if (!existing.isSymbolicLink()) {
+      throw new BrokerError("Path data/models staging harus berupa symlink cache model");
+    }
+    if (readlinkSync(modelsLink) !== modelCacheRoot) {
+      throw new BrokerError("Symlink cache model staging tidak menunjuk cache yang benar");
+    }
+    return;
+  }
+  let cacheStat: ReturnType<typeof lstatSync>;
+  try {
+    cacheStat = lstatSync(modelCacheRoot);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      throw new BrokerError(`Cache model tidak ditemukan: ${modelCacheRoot}`);
+    }
+    throw error;
+  }
+  if (!cacheStat.isDirectory() || cacheStat.isSymbolicLink()) {
+    throw new BrokerError("Cache model wajib berupa direktori reguler");
+  }
+  symlinkSync(modelCacheRoot, modelsLink, process.platform === "win32" ? "junction" : "dir");
+}
+
 function runtimeGidFromEnv(env: NodeJS.ProcessEnv): number | null {
   const raw = env[RUNTIME_GID_ENV];
   if (typeof raw !== "string" || raw.trim().length === 0) return null;
@@ -793,6 +843,13 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   const setDefault = (key: string, value: string): void => {
     if (get(key).length === 0) e[key] = value;
   };
+  const modelCacheRoot = e["MODEL_CACHE_ROOT"];
+  if (typeof modelCacheRoot === "string" && path.isAbsolute(modelCacheRoot)) {
+    linkStagingModelCache({
+      aiPlaneHome: prepared.paths.aiPlaneHome,
+      modelCacheRoot,
+    });
+  }
   const prefix = prepared.identity.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   const platformWebUrl = `http://127.0.0.1:${get("PLATFORM_WEB_PORT", "13000")}`;
   const platformApiUrl = `http://127.0.0.1:${get("PLATFORM_API_PORT", "14000")}`;

@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -100,6 +109,7 @@ import {
   validateBuildArgs,
   validateCacheReference,
 } from "./ci/build-image.ts";
+import { linkStagingModelCache } from "./ephemeral-staging/host-worker.ts";
 import { isRecord, sha256Text } from "./ephemeral-staging/util.ts";
 
 const SHA_A = "a".repeat(40);
@@ -821,6 +831,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(!platformMapped.includes("ppid-api"));
     const ollamaMapped = readFileSync(mapped.overrideFiles["ollama"] ?? "", "utf8");
     assert.ok(!ollamaMapped.includes("gemastik-ci-platform-api"));
+    assert.ok(ollamaMapped.includes("${MODEL_CACHE_ROOT}:/models:ro"));
     const plan: unknown = JSON.parse(
       readFileSync(path.join(paths.configDir, "compose-plan.json"), "utf8"),
     );
@@ -836,6 +847,43 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(Array.isArray(mainServices));
     assert.ok(mainServices.includes("platform-api"));
     assert.ok(mainServices.includes("ppid-api"));
+  });
+});
+
+void test("Cache model staging dipetakan ke AI_PLANE_HOME/data/models secara aman", () => {
+  withTemp("ephemeral-model-link-", (root) => {
+    const aiPlaneHome = path.join(root, "runs", "900-1", "ai-plane-home");
+    const modelCacheRoot = path.join(root, "cache", "entries", "models");
+    mkdirSync(modelCacheRoot, { recursive: true });
+    linkStagingModelCache({ aiPlaneHome, modelCacheRoot });
+    const link = path.join(aiPlaneHome, "data", "models");
+    assert.equal(lstatSync(link).isSymbolicLink(), true);
+    assert.equal(readlinkSync(link), modelCacheRoot);
+    linkStagingModelCache({ aiPlaneHome, modelCacheRoot });
+    assert.equal(readlinkSync(link), modelCacheRoot);
+    const replacement = path.join(root, "cache-lain");
+    mkdirSync(replacement, { recursive: true });
+    assert.throws(() => {
+      linkStagingModelCache({
+        aiPlaneHome,
+        modelCacheRoot: replacement,
+      });
+    }, /tidak menunjuk cache yang benar/);
+    const plain = path.join(root, "runs", "901-1", "ai-plane-home");
+    mkdirSync(path.join(plain, "data", "models"), { recursive: true });
+    assert.throws(() => {
+      linkStagingModelCache({ aiPlaneHome: plain, modelCacheRoot });
+    }, /harus berupa symlink/);
+    const missing = path.join(root, "runs", "902-1", "ai-plane-home");
+    assert.throws(() => {
+      linkStagingModelCache({
+        aiPlaneHome: missing,
+        modelCacheRoot: path.join(root, "cache", "tidak-ada"),
+      });
+    }, /Cache model tidak ditemukan/);
+    assert.throws(() => {
+      linkStagingModelCache({ aiPlaneHome: aiPlaneHome, modelCacheRoot: "relatif" });
+    }, /path absolut/);
   });
 });
 
