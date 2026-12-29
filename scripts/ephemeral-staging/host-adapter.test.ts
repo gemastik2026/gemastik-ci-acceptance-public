@@ -1698,5 +1698,13 @@ void test("Akses runtime rootless membuka kandidat dan bind mount tanpa membuka 
     assert.equal(lstatSync(path.join(aiPlaneHome, "data", "ollama")).mode & 0o777, 0o777);
     assert.equal(lstatSync(path.join(aiPlaneHome, "data", "mineru-api")).mode & 0o777, 0o777);
     assert.equal(lstatSync(runRoot).gid, gid);
+    for (const shared of ["cache", "tmp", "deps"]) {
+      const directory = path.join(runRoot, shared);
+      assert.equal(lstatSync(directory).gid, gid);
+      assert.equal(lstatSync(directory).mode & 0o050, 0o050);
+    }
+    assert.equal(lstatSync(path.join(runRoot, "cache-overlay")).gid, gid);
+    assert.equal(lstatSync(path.join(runRoot, "cache-overlay")).mode & 0o770, 0o770);
+    assert.equal(lstatSync(path.join(runRoot, "cache-overlay", "build")).mode & 0o770, 0o770);
   });
 });
