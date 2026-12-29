@@ -20,9 +20,20 @@ poweroff_clean() {
 }
 
 configure_network() {
-  local iface
-  iface="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -vx 'lo' | head -n 1)"
+  local iface=""
+  local attempt
+  for attempt in $(seq 1 50); do
+    iface="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | grep -vx 'lo' | head -n 1)"
+    if [ -n "$iface" ]; then
+      break
+    fi
+    sleep 0.2
+  done
   if [ -n "${iface:-}" ]; then
+    if [ -w "/proc/sys/net/ipv6/conf/$iface/disable_ipv6" ]; then
+      printf '1\n' > "/proc/sys/net/ipv6/conf/$iface/disable_ipv6" || true
+    fi
+    ip -6 addr flush dev "$iface" || true
     ip link set dev "$iface" up || true
     ip addr replace 10.77.0.2/24 dev "$iface" || true
     ip route replace default via 10.77.0.1 dev "$iface" || true
@@ -31,6 +42,7 @@ configure_network() {
     log "no non-loopback network interface found"
   fi
   mkdir -p /etc
+  rm -f /etc/resolv.conf
   printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
   log "configured DNS 1.1.1.1, 8.8.8.8"
 }

@@ -126,6 +126,8 @@ touch "$MNT/etc/cloud/cloud-init.disabled"
 printf 'gemastik-jit-receiver\n' > "$MNT/etc/hostname"
 for unit in \
   cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service \
+  systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service \
+  systemd-resolved.service systemd-timesyncd.service \
   ssh.service ssh.socket ssh@.service \
   snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service snapd.autoimport.service \
   unattended-upgrades.service apt-daily.service apt-daily-upgrade.service \
