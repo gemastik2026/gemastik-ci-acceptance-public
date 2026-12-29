@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -790,6 +791,66 @@ export function prepareRootlessRuntimeAccess(options: {
   }
 }
 
+function linkSharedCacheDirectory(options: {
+  linkPath: string;
+  targetPath: string;
+  targetLabel: string;
+  linkLabel: string;
+  replaceEmptyDirectory: boolean;
+}): void {
+  if (!path.isAbsolute(options.targetPath)) {
+    throw new BrokerError(`${options.targetLabel} wajib berupa path absolut`);
+  }
+  if (!path.isAbsolute(options.linkPath)) {
+    throw new BrokerError(`${options.linkLabel} wajib berupa path absolut`);
+  }
+  const linkPath = path.resolve(options.linkPath);
+  const targetPath = path.resolve(options.targetPath);
+  if (pathInside(linkPath, targetPath) || pathInside(targetPath, linkPath)) {
+    throw new BrokerError(
+      `${options.linkLabel} dan ${options.targetLabel} tidak boleh saling memuat`,
+    );
+  }
+  mkdirSync(path.dirname(linkPath), { recursive: true, mode: 0o700 });
+  let existing: ReturnType<typeof lstatSync> | null = null;
+  try {
+    existing = lstatSync(linkPath);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+  if (existing !== null) {
+    if (existing.isSymbolicLink()) {
+      if (readlinkSync(linkPath) !== targetPath) {
+        throw new BrokerError(`${options.linkLabel} tidak menunjuk cache yang benar`);
+      }
+      return;
+    }
+    if (options.replaceEmptyDirectory && existing.isDirectory()) {
+      try {
+        rmdirSync(linkPath);
+        existing = null;
+      } catch {
+        throw new BrokerError(`${options.linkLabel} harus berupa symlink`);
+      }
+    } else {
+      throw new BrokerError(`${options.linkLabel} harus berupa symlink`);
+    }
+  }
+  let cacheStat: ReturnType<typeof lstatSync>;
+  try {
+    cacheStat = lstatSync(targetPath);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      throw new BrokerError(`${options.targetLabel} tidak ditemukan: ${targetPath}`);
+    }
+    throw error;
+  }
+  if (!cacheStat.isDirectory() || cacheStat.isSymbolicLink()) {
+    throw new BrokerError(`${options.targetLabel} wajib berupa direktori reguler`);
+  }
+  symlinkSync(targetPath, linkPath, process.platform === "win32" ? "junction" : "dir");
+}
+
 export function linkStagingModelCache(options: {
   aiPlaneHome: string;
   modelCacheRoot: string;
@@ -805,37 +866,26 @@ export function linkStagingModelCache(options: {
   if (pathInside(aiPlaneHome, modelCacheRoot) || pathInside(modelCacheRoot, aiPlaneHome)) {
     throw new BrokerError("Cache model dan AI_PLANE_HOME tidak boleh saling memuat");
   }
-  const dataDir = path.join(aiPlaneHome, "data");
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-  const modelsLink = path.join(dataDir, "models");
-  let existing: ReturnType<typeof lstatSync> | null = null;
-  try {
-    existing = lstatSync(modelsLink);
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") throw error;
-  }
-  if (existing !== null) {
-    if (!existing.isSymbolicLink()) {
-      throw new BrokerError("Path data/models staging harus berupa symlink cache model");
-    }
-    if (readlinkSync(modelsLink) !== modelCacheRoot) {
-      throw new BrokerError("Symlink cache model staging tidak menunjuk cache yang benar");
-    }
-    return;
-  }
-  let cacheStat: ReturnType<typeof lstatSync>;
-  try {
-    cacheStat = lstatSync(modelCacheRoot);
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") {
-      throw new BrokerError(`Cache model tidak ditemukan: ${modelCacheRoot}`);
-    }
-    throw error;
-  }
-  if (!cacheStat.isDirectory() || cacheStat.isSymbolicLink()) {
-    throw new BrokerError("Cache model wajib berupa direktori reguler");
-  }
-  symlinkSync(modelCacheRoot, modelsLink, process.platform === "win32" ? "junction" : "dir");
+  linkSharedCacheDirectory({
+    linkPath: path.join(aiPlaneHome, "data", "models"),
+    targetPath: modelCacheRoot,
+    targetLabel: "Cache model",
+    linkLabel: "Path data/models staging",
+    replaceEmptyDirectory: false,
+  });
+}
+
+export function linkStagingPlaywrightCache(options: {
+  playwrightCacheDir: string;
+  sharedCacheDir: string;
+}): void {
+  linkSharedCacheDirectory({
+    linkPath: options.playwrightCacheDir,
+    targetPath: options.sharedCacheDir,
+    targetLabel: "Cache Playwright",
+    linkLabel: "Path cache Playwright staging",
+    replaceEmptyDirectory: true,
+  });
 }
 
 function runtimeGidFromEnv(env: NodeJS.ProcessEnv): number | null {
@@ -862,6 +912,13 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
       aiPlaneHome: prepared.paths.aiPlaneHome,
       modelCacheRoot,
     });
+    const playwrightCacheDir = e["PLAYWRIGHT_BROWSERS_PATH"];
+    if (typeof playwrightCacheDir === "string" && path.isAbsolute(playwrightCacheDir)) {
+      linkStagingPlaywrightCache({
+        playwrightCacheDir,
+        sharedCacheDir: path.join(path.dirname(modelCacheRoot), "playwright"),
+      });
+    }
   }
   const prefix = prepared.identity.runKey.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   const platformWebUrl = `http://127.0.0.1:${get("PLATFORM_WEB_PORT", "13000")}`;

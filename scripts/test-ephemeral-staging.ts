@@ -109,7 +109,10 @@ import {
   validateBuildArgs,
   validateCacheReference,
 } from "./ci/build-image.ts";
-import { linkStagingModelCache } from "./ephemeral-staging/host-worker.ts";
+import {
+  linkStagingModelCache,
+  linkStagingPlaywrightCache,
+} from "./ephemeral-staging/host-worker.ts";
 import { isRecord, sha256Text } from "./ephemeral-staging/util.ts";
 
 const SHA_A = "a".repeat(40);
@@ -884,6 +887,32 @@ void test("Cache model staging dipetakan ke AI_PLANE_HOME/data/models secara ama
     assert.throws(() => {
       linkStagingModelCache({ aiPlaneHome: aiPlaneHome, modelCacheRoot: "relatif" });
     }, /path absolut/);
+  });
+});
+
+void test("Cache Playwright staging dipetakan ke cache bersama secara aman", () => {
+  withTemp("ephemeral-playwright-link-", (root) => {
+    const playwrightCacheDir = path.join(root, "runs", "904-1", "cache", "playwright");
+    const sharedCacheDir = path.join(root, "cache", "entries", "playwright");
+    mkdirSync(playwrightCacheDir, { recursive: true });
+    mkdirSync(sharedCacheDir, { recursive: true });
+    linkStagingPlaywrightCache({ playwrightCacheDir, sharedCacheDir });
+    assert.equal(lstatSync(playwrightCacheDir).isSymbolicLink(), true);
+    assert.equal(readlinkSync(playwrightCacheDir), sharedCacheDir);
+    linkStagingPlaywrightCache({ playwrightCacheDir, sharedCacheDir });
+    const nonEmpty = path.join(root, "runs", "905-1", "cache", "playwright");
+    mkdirSync(nonEmpty, { recursive: true });
+    writeFileSync(path.join(nonEmpty, "keep"), "data");
+    assert.throws(() => {
+      linkStagingPlaywrightCache({ playwrightCacheDir: nonEmpty, sharedCacheDir });
+    }, /harus berupa symlink/);
+    const missing = path.join(root, "runs", "906-1", "cache", "playwright");
+    assert.throws(() => {
+      linkStagingPlaywrightCache({
+        playwrightCacheDir: missing,
+        sharedCacheDir: path.join(root, "cache", "tidak-ada"),
+      });
+    }, /Cache Playwright tidak ditemukan/);
   });
 });
 
