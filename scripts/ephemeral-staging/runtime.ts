@@ -1205,6 +1205,23 @@ export function generateStagingOverrides(options: {
     if (serviceName === "lightrag-postgres") {
       overrideLines.push(`    user: "0:0"`);
     }
+    if (
+      serviceName === "platform-db" ||
+      serviceName === "ppid-db" ||
+      serviceName === "lightrag-postgres" ||
+      serviceName === "firecrawl-postgres"
+    ) {
+      overrideLines.push(
+        `    healthcheck:`,
+        `      test: !override`,
+        `        - "CMD-SHELL"`,
+        `        - ${JSON.stringify('PGPASSWORD="$${POSTGRES_PASSWORD}" psql -h 127.0.0.1 -p 5432 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -v ON_ERROR_STOP=1 -tAc "SELECT 1" | grep -qx 1')}`,
+        `      interval: 5s`,
+        `      timeout: 5s`,
+        `      retries: 20`,
+        `      start_period: 5s`,
+      );
+    }
   }
   atomicWriteFile(overrideFile, `${overrideLines.join("\n")}\n`, { mode: 0o600 });
 

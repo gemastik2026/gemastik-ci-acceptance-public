@@ -1031,6 +1031,61 @@ function writeComposeFailureDiagnostic(options: {
       timeout: 15_000,
       maxBuffer: 4 * 1024 * 1024,
     });
+    const timeline = spawnSync(
+      "docker",
+      [
+        ...options.args,
+        "ps",
+        "-a",
+        "--format",
+        "{{.Service}}\t{{.State}}\t{{.Health}}\t{{.ExitCode}}\t{{.Name}}",
+      ],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 15_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    const psText = typeof ps.stdout === "string" ? ps.stdout : "";
+    const timelineText = typeof timeline.stdout === "string" ? timeline.stdout : "";
+    const failedServices = new Set<string>();
+    const serviceOutput = timelineText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    for (const line of serviceOutput) {
+      const [service = "", state = "", health = "", exitCode = ""] = line.split("\t");
+      if (!service) continue;
+      const exited =
+        exitCode !== "" && exitCode !== "0"
+          ? true
+          : state.toLowerCase() !== "running" || health.toLowerCase() === "unhealthy";
+      if (exited || state.toLowerCase() === "restarting") failedServices.add(service);
+    }
+    const sections: string[] = [`--- compose ps ---\n${timelineText || psText}`];
+    const failedSections: string[] = [];
+    for (const service of failedServices) {
+      const serviceLogs = spawnSync(
+        "docker",
+        [...options.args, "logs", "--no-color", "--tail", "200", service],
+        {
+          cwd: options.cwd,
+          env: options.env,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 30_000,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      failedSections.push(
+        `--- failed service ${service} ---\n${typeof serviceLogs.stdout === "string" ? serviceLogs.stdout : ""}\n${
+          typeof serviceLogs.stderr === "string" ? serviceLogs.stderr : ""
+        }`,
+      );
+    }
     const logs = spawnSync("docker", [...options.args, "logs", "--no-color", "--tail", "80"], {
       cwd: options.cwd,
       env: options.env,
@@ -1039,14 +1094,13 @@ function writeComposeFailureDiagnostic(options: {
       timeout: 30_000,
       maxBuffer: 8 * 1024 * 1024,
     });
-    const psText = typeof ps.stdout === "string" ? ps.stdout : "";
-    const logsText = `${typeof logs.stdout === "string" ? logs.stdout : ""}\n${
-      typeof logs.stderr === "string" ? logs.stderr : ""
-    }`;
-    const sanitized = redactOutput(
-      `--- compose ps ---\n${psText}\n--- compose logs ---\n${logsText}`,
-      options.env,
-    ).slice(0, 128 * 1024);
+    sections.push(
+      `--- compose logs tail ---\n${typeof logs.stdout === "string" ? logs.stdout : ""}\n${
+        typeof logs.stderr === "string" ? logs.stderr : ""
+      }`,
+      ...failedSections,
+    );
+    const sanitized = redactOutput(sections.join("\n"), options.env).slice(-128 * 1024);
     const logsDir = join(options.runRoot, "logs");
     mkdirSync(logsDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(logsDir, "compose-failure.log"), sanitized, { mode: 0o600 });
