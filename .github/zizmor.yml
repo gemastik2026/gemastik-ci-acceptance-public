@@ -8,4 +8,4 @@ rules:
       - nightly.yml:181
       - nightly.yml:198
       - nightly.yml:225
-      - pr.yml:25
+      - pr.yml:26
