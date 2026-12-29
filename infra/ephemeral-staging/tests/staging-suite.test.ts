@@ -364,6 +364,20 @@ void test("validasi compose suite mewajibkan Ollama host-only tanpa service loka
           name: "gemastik-100-2",
           services: {
             "platform-api": {
+              environment: { ALLOW_LOCAL_WEBHOOKS: "true" },
+              networks: { "staging-shared": null },
+            },
+          },
+        },
+        { runRoot, approvedReadOnlyCacheRoots: [] },
+      );
+    }, /tidak boleh memakai ALLOW_LOCAL_WEBHOOKS/);
+    assert.throws(() => {
+      validateStagingComposeConfig(
+        {
+          name: "gemastik-100-2",
+          services: {
+            "platform-api": {
               environment: { OLLAMA_BASE_URL: "http://host.docker.internal:11434" },
               extra_hosts: { "host.docker.internal": "host-gateway" },
             },
@@ -398,6 +412,19 @@ void test("validasi compose suite mewajibkan Ollama host-only tanpa service loka
             environment: { AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434" },
             extra_hosts: ["host.docker.internal=192.0.2.10"],
             networks: { "staging-shared": null },
+          },
+          "firecrawl-api": {
+            environment: { ALLOW_LOCAL_WEBHOOKS: "true" },
+            networks: { "staging-shared": null },
+          },
+          "firecrawl-playwright": {
+            environment: { ALLOW_LOCAL_WEBHOOKS: "true" },
+            networks: { "staging-shared": null },
+          },
+          "staging-controlled-page": {
+            networks: {
+              "staging-shared": { aliases: ["staging-controlled-page.synthetic.test"] },
+            },
           },
         },
       },

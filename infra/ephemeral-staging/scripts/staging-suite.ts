@@ -46,6 +46,7 @@ const TRUSTED_CONTROLLER_FILES = [
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
+const STAGING_CONTROLLED_PAGE_HOST = "staging-controlled-page.synthetic.test";
 const STAGING_OLLAMA_BASE_URL = "http://host.docker.internal:11434";
 const STAGING_OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags";
 const OLLAMA_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -478,7 +479,7 @@ function loopbackServiceUrl(
 }
 
 function controlledPageUrl(runKey: string): string {
-  return `http://staging-controlled-page/berita-${runKey}`;
+  return `http://${STAGING_CONTROLLED_PAGE_HOST}/berita-${runKey}`;
 }
 
 function controlledPageOverrideYaml(options: { runKey: string; image: string }): string {
@@ -511,7 +512,18 @@ function controlledPageOverrideYaml(options: { runKey: string; image: string }):
     "  response.end(html);",
     "}).listen(80, '0.0.0.0');",
   ].join("\n");
-  const healthcheckScript = `fetch(${JSON.stringify(`http://127.0.0.1${expectedPath}`)}).then((response)=>{if(!response.ok)throw new Error('HTTP '+response.status);return response.text();}).then((text)=>{if(!text.includes(${JSON.stringify(safeToken)}))throw new Error('token');process.exit(0);}).catch(()=>process.exit(1));`;
+  const healthcheckScript = [
+    `fetch(${JSON.stringify(`http://127.0.0.1${expectedPath}`)})`,
+    ".then((response) => {",
+    "  if (!response.ok) throw new Error('HTTP ' + response.status);",
+    "  return response.text();",
+    "})",
+    ".then((text) => {",
+    `  if (!text.includes(${JSON.stringify(safeToken)})) throw new Error('token');`,
+    "  process.exit(0);",
+    "})",
+    ".catch(() => process.exit(1));",
+  ].join("\n");
   return [
     "services:",
     "  staging-controlled-page:",
@@ -541,8 +553,10 @@ function controlledPageOverrideYaml(options: { runKey: string; image: string }):
     "      retries: 12",
     "    labels:",
     `      gemastik.ephemeral.run: ${JSON.stringify(options.runKey)}`,
-    "    networks: !override",
-    "      - staging-shared",
+    "    networks:",
+    "      staging-shared:",
+    "        aliases:",
+    `          - ${STAGING_CONTROLLED_PAGE_HOST}`,
     "",
   ].join("\n");
 }
@@ -794,6 +808,13 @@ export function validateStagingComposeConfig(
       continue;
     }
     const environment = isRecord(serviceRaw["environment"]) ? serviceRaw["environment"] : {};
+    if (
+      "ALLOW_LOCAL_WEBHOOKS" in environment &&
+      serviceName !== "firecrawl-api" &&
+      serviceName !== "firecrawl-playwright"
+    ) {
+      errors.push(`Layanan ${serviceName} tidak boleh memakai ALLOW_LOCAL_WEBHOOKS pada staging`);
+    }
     const ollamaConsumers = ["OLLAMA_BASE_URL", "AI_PLANE_OLLAMA_URL"].filter(
       (key) => key in environment,
     );

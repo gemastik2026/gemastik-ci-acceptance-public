@@ -892,7 +892,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(
       main.includes("POSTGRES_DATABASE: ${LIGHTRAG_POSTGRES_DB:?LIGHTRAG_POSTGRES_DB wajib}"),
     );
-    assert.ok(main.includes('ALLOW_LOCAL_WEBHOOKS: "true"'));
+    assert.equal(main.match(/ALLOW_LOCAL_WEBHOOKS: "true"/g)?.length, 2);
     assert.ok(main.includes("tmpfs: !override"));
     assert.ok(main.includes("/usr/src/app/systems/platform/web/.next/cache:size=128m,mode=1777"));
     assert.ok(main.includes("extra_hosts: !override"));
@@ -905,6 +905,12 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(!main.includes("runtime: nvidia"));
     assert.ok(!main.includes("\n  ollama:\n"));
     assert.ok(!main.includes("gemastik_default"));
+    const productionFirecrawlCompose = readFileSync(
+      path.join(process.cwd(), "systems/ai-plane/compose.firecrawl.yml"),
+      "utf8",
+    );
+    assert.ok(!productionFirecrawlCompose.includes("ALLOW_LOCAL_WEBHOOKS"));
+    assert.ok(!productionFirecrawlCompose.includes("staging-controlled-page"));
     const rootCompose = readFileSync(path.join(paths.configDir, "compose-root.yml"), "utf8");
     assert.ok(rootCompose.includes("gemastik-777-2"));
     assert.ok(rootCompose.includes("gemastik-777-2-default"));
