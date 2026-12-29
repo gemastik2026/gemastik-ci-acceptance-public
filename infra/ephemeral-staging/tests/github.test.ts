@@ -246,6 +246,43 @@ void test("verifyExpectedJobs menolak job hilang, duplikat, non-numerik, dilewat
   });
   assert.equal(summary.jobCount, 2);
   assert.deepEqual(summary.jobIds, [1, 2]);
+  const withOptionalSkipped = verifyExpectedJobs({
+    jobs: [
+      ...jobs,
+      {
+        id: 3,
+        run_id: RUN_ID,
+        run_attempt: RUN_ATTEMPT,
+        name: "ephemeral-staging / recover-provision",
+        status: "completed",
+        conclusion: "skipped",
+      },
+    ],
+    expectedJobs: ["prepare", "security / scan (javascript-typescript)"],
+    runId: RUN_ID,
+    runAttempt: RUN_ATTEMPT,
+  });
+  assert.equal(withOptionalSkipped.jobCount, 3);
+  assert.throws(
+    () =>
+      verifyExpectedJobs({
+        jobs: [
+          ...jobs,
+          {
+            id: 4,
+            run_id: RUN_ID,
+            run_attempt: RUN_ATTEMPT,
+            name: "ephemeral-staging / recover-provision",
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+        expectedJobs: ["prepare", "security / scan (javascript-typescript)"],
+        runId: RUN_ID,
+        runAttempt: RUN_ATTEMPT,
+      }),
+    /Job tambahan.*tidak sukses/,
+  );
   assert.throws(
     () =>
       verifyExpectedJobs({

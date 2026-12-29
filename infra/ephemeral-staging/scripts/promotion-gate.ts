@@ -13,6 +13,7 @@ import {
   parseArgs,
   readJsonFile,
   requireArg,
+  requireArray,
   requireBoolean,
   requireChoice,
   requireCorrelationId,
@@ -69,6 +70,7 @@ interface RunEvidenceExpectation {
   expectedMainSha?: unknown;
   candidateSha?: unknown;
   correlationId?: unknown;
+  requiredJobs?: unknown;
 }
 
 interface RunEvidenceSummary {
@@ -298,6 +300,17 @@ export function verifyRunResultEvidence(
     "run.expectedJobCount",
   );
   if (jobCount < expectedJobCount) fail("Jumlah job run kurang dari target wajib");
+  const requiredJobs = requireArray(expected.requiredJobs, "required_jobs").map((entry) =>
+    requireString(entry, "required_job"),
+  );
+  if (requiredJobs.length === 0) fail("Daftar job wajib kontrak kosong");
+  if (new Set(requiredJobs).size !== requiredJobs.length) {
+    fail("Daftar job wajib kontrak duplikat");
+  }
+  if (expectedJobCount !== requiredJobs.length) {
+    fail("Jumlah job wajib pada bukti run tidak cocok");
+  }
+  const requiredSet = new Set(requiredJobs);
   const jobsRaw = evidence["jobs"];
   if (!isUnknownArray(jobsRaw) || jobsRaw.length !== jobCount) {
     fail("Daftar job bukti run tidak lengkap");
@@ -305,16 +318,15 @@ export function verifyRunResultEvidence(
   const jobs = jobsRaw;
   const names = new Set<string>();
   const ids = new Set<number>();
+  const succeededRequired = new Set<string>();
   const badConclusions = new Set([
     "failure",
     "cancelled",
     "timed_out",
     "action_required",
     "startup_failure",
-    "skipped",
     "stale",
   ]);
-  let successCount = 0;
   for (const job of jobs) {
     if (!isRecord(job)) fail("Entri job bukti run tidak valid");
     const id = requirePositiveInteger(job["id"], "run.job.id");
@@ -324,21 +336,32 @@ export function verifyRunResultEvidence(
     if (names.has(name)) fail(`Job run duplikat pada bukti: ${name}`);
     names.add(name);
     const conclusion = job["conclusion"];
-    if (conclusion === "success") {
-      successCount += 1;
+    if (requiredSet.has(name)) {
+      if (conclusion !== "success") {
+        const conclusionText = describeUnknown(conclusion);
+        fail(`Job wajib pada bukti run tidak sukses: ${name} (${conclusionText})`);
+      }
+      succeededRequired.add(name);
       continue;
     }
-    if (conclusion === null || conclusion === undefined || conclusion === "in_progress") {
+    if (
+      conclusion === "success" ||
+      conclusion === "neutral" ||
+      conclusion === "skipped" ||
+      conclusion === null ||
+      conclusion === "in_progress"
+    ) {
       continue;
     }
     const conclusionText = describeUnknown(conclusion);
     if (badConclusions.has(conclusionText)) {
-      fail(`Job run tidak sukses pada bukti: ${name} (${conclusionText})`);
+      fail(`Job tambahan pada bukti run tidak sukses: ${name} (${conclusionText})`);
     }
-    fail(`Kesimpulan job run tidak dikenal pada bukti: ${name} (${conclusionText})`);
+    fail(`Kesimpulan job tambahan tidak dikenal pada bukti: ${name} (${conclusionText})`);
   }
-  if (successCount < expectedJobCount) {
-    fail("Job wajib pada bukti run belum seluruhnya sukses");
+  const missingRequired = requiredJobs.filter((name) => !succeededRequired.has(name));
+  if (missingRequired.length > 0) {
+    fail(`Job wajib hilang pada bukti run: ${missingRequired.join(", ")}`);
   }
   return {
     repository,
@@ -522,7 +545,10 @@ export function evaluatePromotionGate(input: PromotionGateInput): PromotionGateS
   }
   const runEvidence = input.runEvidence ?? input.runJobsEvidence;
   if (runEvidence === undefined) fail("Bukti run wajib tersedia");
-  const runSummary = verifyRunResultEvidence(runEvidence, expectedIdentity);
+  const runSummary = verifyRunResultEvidence(runEvidence, {
+    ...expectedIdentity,
+    requiredJobs: contract.requiredJobs,
+  });
   const stagingConfig = isRecord(input.stagingConfig)
     ? input.stagingConfig
     : fail("Konfigurasi pemeriksaan staging tidak valid");

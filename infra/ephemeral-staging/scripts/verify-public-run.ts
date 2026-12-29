@@ -358,7 +358,8 @@ export function verifyExpectedJobs({
     } else if (
       job["status"] === "completed" &&
       job["conclusion"] !== "success" &&
-      job["conclusion"] !== "neutral"
+      job["conclusion"] !== "neutral" &&
+      job["conclusion"] !== "skipped"
     ) {
       fail(`Job tambahan pada run tidak sukses: ${name} (${String(job["conclusion"])})`);
     }

@@ -568,18 +568,115 @@ void test("evaluatePromotionGate lulus hanya saat bukti run, staging, finalizer,
       }),
     /Jenis bukti run/,
   );
+  const baseRunEvidence = validRunEvidence();
+  const optionalSkipped = evaluatePromotionGate({
+    ...input,
+    runEvidence: {
+      ...baseRunEvidence,
+      jobCount: baseRunEvidence.jobCount + 1,
+      jobs: [
+        ...baseRunEvidence.jobs,
+        {
+          id: 900,
+          name: "ephemeral-staging / recover-provision",
+          conclusion: "skipped",
+        },
+      ],
+    },
+  });
+  assert.equal(optionalSkipped.ok, true);
+  assert.equal(optionalSkipped.runJobCount, baseRunEvidence.jobCount + 1);
+  const neutralOptional = evaluatePromotionGate({
+    ...input,
+    runEvidence: {
+      ...baseRunEvidence,
+      jobCount: baseRunEvidence.jobCount + 1,
+      jobs: [
+        ...baseRunEvidence.jobs,
+        { id: 901, name: "ephemeral-staging / optional", conclusion: "neutral" },
+      ],
+    },
+  });
+  assert.equal(neutralOptional.ok, true);
+  const runningOptional = evaluatePromotionGate({
+    ...input,
+    runEvidence: {
+      ...baseRunEvidence,
+      jobCount: baseRunEvidence.jobCount + 1,
+      jobs: [
+        ...baseRunEvidence.jobs,
+        {
+          id: 902,
+          name: "ephemeral-staging / optional",
+          conclusion: null,
+        },
+      ],
+    },
+  });
+  assert.equal(runningOptional.ok, true);
+  assert.throws(
+    () =>
+      evaluatePromotionGate({
+        ...input,
+        runEvidence: validRunEvidence({
+          jobs: baseRunEvidence.jobs.map((job, index) =>
+            index === 0 ? { ...job, conclusion: "skipped" } : job,
+          ),
+        }),
+      }),
+    /Job wajib.*tidak sukses/,
+  );
+  assert.throws(
+    () =>
+      evaluatePromotionGate({
+        ...input,
+        runEvidence: validRunEvidence({
+          jobCount: baseRunEvidence.jobCount - 1,
+          expectedJobCount: baseRunEvidence.expectedJobCount - 1,
+          jobs: baseRunEvidence.jobs.slice(0, -1),
+        }),
+      }),
+    /Jumlah job wajib/,
+  );
   assert.throws(
     () =>
       evaluatePromotionGate({
         ...input,
         runEvidence: validRunEvidence({
           jobs: [
-            { id: 1, name: "prepare", conclusion: "success" },
-            { id: 2, name: "lint", conclusion: "skipped" },
+            ...baseRunEvidence.jobs.slice(0, -1),
+            { id: 903, name: "ephemeral-staging / optional", conclusion: "success" },
           ],
         }),
       }),
-    /tidak sukses/,
+    /Job wajib hilang/,
+  );
+  assert.throws(
+    () =>
+      evaluatePromotionGate({
+        ...input,
+        runEvidence: {
+          ...baseRunEvidence,
+          jobCount: baseRunEvidence.jobCount + 1,
+          jobs: [
+            ...baseRunEvidence.jobs,
+            { id: 904, name: "ephemeral-staging / optional", conclusion: "failure" },
+          ],
+        },
+      }),
+    /Job tambahan.*tidak sukses/,
+  );
+  assert.throws(
+    () =>
+      evaluatePromotionGate({
+        ...input,
+        runEvidence: {
+          ...baseRunEvidence,
+          jobCount: baseRunEvidence.jobCount + 1,
+          jobs: [...baseRunEvidence.jobs, { id: 905, name: "ephemeral-staging / optional" }],
+        },
+      }),
+    /tidak dikenal/,
   );
   assert.throws(
     () =>
