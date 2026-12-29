@@ -13,6 +13,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -1062,6 +1063,134 @@ function grantMirrorReadAccess(root: string): void {
   }
 }
 
+function symlinkStagingPath(target: string, linkPath: string): void {
+  const targetStat = statSync(target);
+  symlinkSync(
+    target,
+    linkPath,
+    targetStat.isDirectory() ? (process.platform === "win32" ? "junction" : "dir") : "file",
+  );
+}
+
+export function prepareTrustedMirrorDependencies(options: {
+  controllerRoot: string;
+  mirrorRoot: string;
+}): void {
+  const controllerRoot = resolve(options.controllerRoot);
+  const mirrorRoot = resolve(options.mirrorRoot);
+  const controllerModules = join(controllerRoot, "node_modules");
+  const lockFile = join(controllerRoot, "package-lock.json");
+  if (!existsSync(controllerModules)) {
+    fail("node_modules pengendali tepercaya tidak ditemukan");
+  }
+  if (!existsSync(lockFile)) fail("package-lock pengendali tepercaya tidak ditemukan");
+  const lock = parseJson(readFileSync(lockFile, "utf8"), "package-lock pengendali tepercaya");
+  if (!isRecord(lock) || !isRecord(lock["packages"])) {
+    fail("package-lock pengendali tepercaya tidak valid");
+  }
+  const packages = lock["packages"];
+  const workspaceLinks = new Map<string, string>();
+  for (const [key, rawEntry] of Object.entries(packages)) {
+    if (!isRecord(rawEntry) || rawEntry["link"] !== true) continue;
+    const resolved = rawEntry["resolved"];
+    if (key.startsWith("node_modules/") && typeof resolved === "string" && resolved.length > 0) {
+      workspaceLinks.set(key, resolved);
+    }
+  }
+  const dependencyErrors: string[] = [];
+  for (const [key, rawEntry] of Object.entries(packages)) {
+    if (!isRecord(rawEntry) || rawEntry["link"] === true) continue;
+    const version = rawEntry["version"];
+    if (typeof version !== "string") continue;
+    const installedPath =
+      key.startsWith("node_modules/") || /^(?:packages|systems)\/.+\/node_modules\//.test(key)
+        ? join(controllerRoot, key)
+        : null;
+    if (!installedPath) continue;
+    const packageFile = join(installedPath, "package.json");
+    if (!existsSync(packageFile)) {
+      if (rawEntry["optional"] !== true) dependencyErrors.push(`${key} tidak terpasang`);
+      continue;
+    }
+    let installedVersion: unknown = null;
+    try {
+      const installed: unknown = JSON.parse(readFileSync(packageFile, "utf8"));
+      installedVersion = isRecord(installed) ? installed["version"] : null;
+    } catch {
+      installedVersion = null;
+    }
+    if (installedVersion !== version) {
+      dependencyErrors.push(`${key} versi ${String(installedVersion)} bukan ${version}`);
+    }
+  }
+  if (dependencyErrors.length > 0) {
+    fail(
+      `Dependency pengendali tepercaya tidak cocok dengan package-lock: ${dependencyErrors.slice(0, 5).join("; ")}`,
+    );
+  }
+  const mirrorModules = join(mirrorRoot, "node_modules");
+  if (existsSync(mirrorModules)) rmSync(mirrorModules, { recursive: true, force: true });
+  mkdirSync(mirrorModules, { recursive: true, mode: 0o755 });
+  for (const entry of readdirSync(controllerModules, { withFileTypes: true })) {
+    const name = entry.name;
+    const topKey = `node_modules/${name}`;
+    if (workspaceLinks.has(topKey)) continue;
+    const source = join(controllerModules, name);
+    if (name.startsWith("@")) {
+      const scopeLinkKeys = [...workspaceLinks.keys()].filter((key) =>
+        key.startsWith(`${topKey}/`),
+      );
+      if (scopeLinkKeys.length === 0) {
+        symlinkStagingPath(source, join(mirrorModules, name));
+        continue;
+      }
+      const mirrorScope = join(mirrorModules, name);
+      mkdirSync(mirrorScope, { recursive: true, mode: 0o755 });
+      for (const child of readdirSync(source)) {
+        const childKey = `${topKey}/${child}`;
+        if (workspaceLinks.has(childKey)) continue;
+        symlinkStagingPath(join(source, child), join(mirrorScope, child));
+      }
+      continue;
+    }
+    symlinkStagingPath(source, join(mirrorModules, name));
+  }
+  for (const [key, workspaceRelative] of workspaceLinks) {
+    const target = resolve(mirrorRoot, workspaceRelative);
+    if (!isWithin(mirrorRoot, target) || target === mirrorRoot) {
+      fail(`Link workspace tidak valid pada package-lock: ${key}`);
+    }
+    if (!existsSync(join(target, "package.json"))) {
+      fail(`Workspace kandidat untuk ${key} tidak ditemukan`);
+    }
+    const destination = join(mirrorRoot, key);
+    mkdirSync(dirname(destination), { recursive: true, mode: 0o755 });
+    symlinkSync(target, destination, process.platform === "win32" ? "junction" : "dir");
+  }
+  for (const workspaceRelative of new Set(workspaceLinks.values())) {
+    const normalized = workspaceRelative.replace(/\\/g, "/").replace(/\/+$/, "");
+    const nestedPrefix = `${normalized}/node_modules/`;
+    if (!Object.keys(packages).some((key) => key.startsWith(nestedPrefix))) continue;
+    const controllerWorkspaceModules = join(controllerRoot, normalized, "node_modules");
+    if (!existsSync(controllerWorkspaceModules)) {
+      fail(`node_modules workspace ${normalized} tidak ditemukan di pengendali tepercaya`);
+    }
+    const mirrorWorkspace = join(mirrorRoot, normalized);
+    if (!existsSync(mirrorWorkspace)) {
+      fail(`Workspace kandidat ${normalized} tidak ditemukan`);
+    }
+    const mirrorWorkspaceModules = join(mirrorWorkspace, "node_modules");
+    if (existsSync(mirrorWorkspaceModules)) {
+      rmSync(mirrorWorkspaceModules, { recursive: true, force: true });
+    }
+    symlinkSync(
+      controllerWorkspaceModules,
+      mirrorWorkspaceModules,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  }
+}
+
 function prepareCandidateMirror(options: {
   candidateDir: string;
   candidateSha: string;
@@ -1092,36 +1221,11 @@ function prepareCandidateMirror(options: {
   const mirrorE2e = join(mirrorRoot, "e2e");
   if (existsSync(mirrorE2e)) rmSync(mirrorE2e, { recursive: true, force: true });
   cpSync(trustedE2eDir, mirrorE2e, { recursive: true, dereference: true });
+  prepareTrustedMirrorDependencies({
+    controllerRoot: options.controllerRoot,
+    mirrorRoot,
+  });
   grantMirrorReadAccess(mirrorRoot);
-  const mirrorNodeModules = join(mirrorRoot, "node_modules");
-  const controllerModules = join(options.controllerRoot, "node_modules");
-  const candidateModules = join(options.candidateDir, "node_modules");
-  const linkType = process.platform === "win32" ? "junction" : "dir";
-  if (existsSync(controllerModules)) {
-    symlinkSync(controllerModules, mirrorNodeModules, linkType);
-  } else if (existsSync(candidateModules)) {
-    symlinkSync(candidateModules, mirrorNodeModules, linkType);
-  } else {
-    run(
-      "npm",
-      [
-        "ci",
-        "--strict-peer-deps",
-        "--engine-strict",
-        "--include=optional",
-        "--prefer-offline",
-        "--no-audit",
-        "--no-fund",
-        "--ignore-scripts",
-      ],
-      {
-        cwd: mirrorRoot,
-        env: options.baseEnv,
-        label: "npm ci mirror E2E",
-        timeoutMs: 900_000,
-      },
-    );
-  }
   return mirrorRoot;
 }
 
@@ -1894,6 +1998,18 @@ async function main(): Promise<void> {
     requiredChecks,
     candidateSha,
     runKey,
+  );
+  run(
+    node,
+    [
+      controllerFile("scripts/ci/strict.ts"),
+      "npm",
+      "run",
+      "build",
+      "--workspace",
+      "@gemastik/mcp-apps",
+    ],
+    { cwd: mirrorRoot, env: baseEnv, label: "build mcp-apps kandidat" },
   );
   const crossPlaneChecks: ReadonlyArray<readonly [string, string]> = [
     ["test:ppid-cross-plane", "test:ppid-cross-plane"],
