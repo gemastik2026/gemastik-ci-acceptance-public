@@ -1488,6 +1488,12 @@ void test("Cleanup idempoten membersihkan worker, VM, runtime, kandidat, lease, 
     );
     const hostLock = acquireBrokerHostLock(config.stateRoot, RUN_KEY, 60_000, NOW);
     assert.equal(existsSync(hostLock.lockFile), true);
+    mkdirSync(path.join(config.workRoot, RUN_KEY, "config"), { recursive: true });
+    writeFileSync(
+      path.join(config.workRoot, RUN_KEY, ".ephemeral-run.json"),
+      '{"marker":"ephemeral-staging-run"}\n',
+      "utf8",
+    );
     mkdirSync(path.dirname(paths.guestResultFile), { recursive: true });
     writeFileSync(
       paths.guestResultFile,
