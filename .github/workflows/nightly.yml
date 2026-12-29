@@ -1,5 +1,5 @@
 name: Nightly ephemeral staging
-run-name: Nightly ${{ github.run_id }}-${{ github.run_attempt }}
+run-name: Nightly ${{ github.repository_owner }}-${{ github.event.repository.name }}-${{ github.repository_id }}-${{ github.run_id }}-${{ github.run_attempt }}
 on:
   schedule:
     - cron: "17 18 * * *"
