@@ -18,6 +18,8 @@ import {
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:net";
+import type { Server } from "node:net";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -250,6 +252,7 @@ export interface HostWorkerDependencies {
   waitForAssignment?:
     ((options: WaitForRunnerAssignmentOptions) => Promise<RunnerAssignmentResult>) | undefined;
   materializeCandidate?: ((input: MaterializeCandidateInput) => Promise<void> | void) | undefined;
+  allocatePorts?: (() => Promise<Record<string, number>>) | undefined;
   createPreparedRun?: ((options: StartRunOptions) => StartedRun) | undefined;
   provisionPreparedRun?:
     ((started: StartedRun, options: ProvisionPreparedRunOptions) => StartedRun) | undefined;
@@ -875,6 +878,61 @@ export function linkStagingModelCache(options: {
   });
 }
 
+const STAGING_PORT_NAMES = [
+  "ai-plane-adapter",
+  "firecrawl",
+  "platform-api",
+  "platform-web",
+  "platform-db",
+  "platform-seaweedfs",
+  "ppid-api",
+  "ppid-mcp",
+  "ppid-web",
+  "dukcapil-api",
+  "dukcapil-mcp",
+  "dpmptsp-api",
+  "dpmptsp-mcp",
+  "ollama",
+] as const;
+
+export async function allocateStagingLoopbackPorts(): Promise<Record<string, number>> {
+  const servers: Array<{ name: string; server: Server }> = [];
+  const ports: Record<string, number> = {};
+  try {
+    for (const name of STAGING_PORT_NAMES) {
+      const port = await new Promise<number>((resolve, reject) => {
+        const server = createServer();
+        server.unref();
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => {
+          const address = server.address();
+          if (!address || typeof address === "string") {
+            server.close();
+            reject(new BrokerError("Port loopback staging tidak tersedia"));
+            return;
+          }
+          servers.push({ name, server });
+          resolve(address.port);
+        });
+      });
+      if (Object.values(ports).includes(port)) {
+        throw new BrokerError("Alokasi port loopback staging menghasilkan port duplikat");
+      }
+      ports[name] = port;
+    }
+    return ports;
+  } finally {
+    await Promise.all(
+      servers.map(
+        ({ server }) =>
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+          }),
+      ),
+    );
+  }
+}
+
 export function linkStagingPlaywrightCache(options: {
   playwrightCacheDir: string;
   sharedCacheDir: string;
@@ -1251,6 +1309,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       env: options.env,
     });
 
+    const ports = await (deps.allocatePorts ?? allocateStagingLoopbackPorts)();
     const createPrepared = deps.createPreparedRun ?? createPreparedRun;
     const prepared = createPrepared({
       stateRoot: config.stateRoot,
@@ -1266,6 +1325,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       ttlMs: config.leaseTtlMs,
       hostLockTtlMs: config.hostLockTtlMs,
       owner: brokerOwner(runKey),
+      ports,
       now: () => now(),
       ...(deps.commandRunner ? { runner: deps.commandRunner } : {}),
     });
