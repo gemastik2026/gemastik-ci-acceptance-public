@@ -871,6 +871,8 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(main.includes("staging-shared"));
     assert.ok(main.includes("NODE_ENV: development"));
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
+    assert.ok(main.includes('  lightrag-postgres:\n    restart: "no"'));
+    assert.ok(main.includes('    user: "0:0"'));
     assert.ok(main.includes("extra_hosts: !override"));
     assert.ok(main.includes('- "host.docker.internal:192.0.2.10"'));
     assert.ok(!main.includes("extra_hosts: !reset []"));

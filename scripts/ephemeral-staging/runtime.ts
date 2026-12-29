@@ -1175,6 +1175,9 @@ export function generateStagingOverrides(options: {
         `      PLATFORM_MCP_AGGREGATE_DEV: "true"`,
       );
     }
+    if (serviceName === "lightrag-postgres") {
+      overrideLines.push(`    user: "0:0"`);
+    }
   }
   atomicWriteFile(overrideFile, `${overrideLines.join("\n")}\n`, { mode: 0o600 });
 
