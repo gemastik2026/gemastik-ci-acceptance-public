@@ -165,7 +165,10 @@ Host staging di `ai-server` menjalankan kontroler tepercaya dari commit `M` di
 `/etc/gemastik-ephemeral/broker.json` dan `broker.env`, kredensial verifier
 host-only di `/etc/gemastik-ephemeral/verifier-app.json` dan `verifier-app.pem`,
 serta wrapper empat fixed command dan `ssh-dispatch` di
-`/opt/gemastik-ephemeral/bin/`. Supervisor SSH memakai akun `gemastik-sv`
+`/opt/gemastik-ephemeral/bin/`. Dependency Node pengendali dipasang dari
+`package-lock.json` commit `M`; mirror kandidat memakai dependency eksternal
+dari pengendali tepercaya tetapi membuat ulang seluruh workspace link agar
+menunjuk source kandidat `S`. Supervisor SSH memakai akun `gemastik-sv`
 dengan forced command, sedangkan runtime GPU memakai Docker rootless terpisah
 pada socket Unix `gemastik-rt`. Relay egress dan hasil dipasang dari
 `infra/ephemeral-staging/relays/` ke `/opt/gemastik-ephemeral/relays/` dan
