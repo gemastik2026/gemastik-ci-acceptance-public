@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { request as httpRequest } from "node:http";
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   constants,
@@ -48,6 +49,10 @@ const TRUSTED_CONTROLLER_FILES = [
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const DIGEST_HEX = /^[0-9a-f]{64}$/;
 const STAGING_CONTROLLED_PAGE_HOST = "staging-controlled-page.synthetic.test";
+const STAGING_GPU_DEVICE_ID = "1";
+const STAGING_MIN_GPU_FREE_MIB = 10 * 1024;
+const STAGING_GPU_WAIT_TIMEOUT_MS = 6 * 60 * 1000;
+const STAGING_GPU_POLL_INTERVAL_MS = 5_000;
 const STAGING_OLLAMA_BASE_URL = "http://host.docker.internal:11434";
 const STAGING_OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags";
 const OLLAMA_MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -929,6 +934,88 @@ export function validateStagingComposeConfig(
   if (errors.length > 0) fail(errors.join("; "));
 }
 
+interface StagingGpuSample {
+  deviceId: string;
+  totalMiB: number;
+  usedMiB: number;
+  freeMiB: number;
+}
+
+function logStagingVram(runRoot: string, label: string, text: string): void {
+  try {
+    const logsDir = join(runRoot, "logs");
+    mkdirSync(logsDir, { recursive: true, mode: 0o700 });
+    appendFileSync(
+      join(logsDir, "vram.log"),
+      `${new Date().toISOString()} ${label}: ${text.replace(/\s+/g, " ").trim()}\n`,
+      { mode: 0o600 },
+    );
+  } catch {
+    void 0;
+  }
+}
+
+function probeStagingGpu(runRoot: string, label: string): StagingGpuSample {
+  const result = spawnSync(
+    "nvidia-smi",
+    ["--query-gpu=index,memory.total,memory.used,memory.free", "--format=csv,noheader,nounits"],
+    { encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024 },
+  );
+  const raw = `${typeof result.stdout === "string" ? result.stdout : ""}\n${
+    typeof result.stderr === "string" ? result.stderr : ""
+  }`.trim();
+  logStagingVram(runRoot, label, raw);
+  if (result.error || result.status !== 0) {
+    fail(
+      `nvidia-smi gagal saat menyiapkan staging: ${
+        result.error?.message ?? (typeof result.stderr === "string" ? result.stderr.trim() : "")
+      }`,
+    );
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const columns = line.split(",").map((value) => value.trim());
+    if (columns.length < 4) continue;
+    const [deviceId, total, used, free] = columns;
+    if (deviceId !== STAGING_GPU_DEVICE_ID) continue;
+    const totalMiB = Number(total);
+    const usedMiB = Number(used);
+    const freeMiB = Number(free);
+    if (![totalMiB, usedMiB, freeMiB].every((value) => Number.isFinite(value))) break;
+    return { deviceId, totalMiB, usedMiB, freeMiB };
+  }
+  fail(`GPU staging device ${STAGING_GPU_DEVICE_ID} tidak ditemukan`);
+}
+
+function waitForStagingGpuCapacity(options: { runRoot: string; label: string }): void {
+  const deadline = Date.now() + STAGING_GPU_WAIT_TIMEOUT_MS;
+  for (;;) {
+    const sample = probeStagingGpu(options.runRoot, options.label);
+    if (sample.freeMiB >= STAGING_MIN_GPU_FREE_MIB) return;
+    if (Date.now() >= deadline) {
+      fail(
+        `GPU staging device ${STAGING_GPU_DEVICE_ID} sibuk: bebas ${String(sample.freeMiB)} MiB < ${String(STAGING_MIN_GPU_FREE_MIB)} MiB setelah ${String(STAGING_GPU_WAIT_TIMEOUT_MS)} ms`,
+      );
+    }
+    const delay = Math.min(STAGING_GPU_POLL_INTERVAL_MS, deadline - Date.now());
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, delay));
+  }
+}
+
+function isVramAllocationFailureDiagnostic(text: string): boolean {
+  return /out of memory|CUDA out of memory|No available memory|Free memory on device|gpu_memory_utilization|memory utilization|CUDNN_STATUS_ALLOC_FAILED|std::bad_alloc/i.test(
+    text,
+  );
+}
+
+function readComposeFailureDiagnostic(runRoot: string): string {
+  try {
+    const file = join(runRoot, "logs", "compose-failure.log");
+    return existsSync(file) ? readFileSync(file, "utf8").slice(-3_500) : "";
+  } catch {
+    return "";
+  }
+}
+
 function writeComposeFailureDiagnostic(options: {
   args: string[];
   cwd: string;
@@ -1023,25 +1110,59 @@ function startStagingCompose(options: {
       approvedReadOnlyCacheRoots,
       expectedProjectPrefix: component.projectName,
     });
-    try {
-      run(
-        "docker",
-        [...args, "up", "-d", "--no-build", "--wait", "--wait-timeout", "600", "--remove-orphans"],
-        {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      waitForStagingGpuCapacity({
+        runRoot: options.runRoot,
+        label: `${component.component} sebelum startup percobaan ${String(attempt + 1)}`,
+      });
+      try {
+        run(
+          "docker",
+          [
+            ...args,
+            "up",
+            "-d",
+            "--no-build",
+            "--wait",
+            "--wait-timeout",
+            "600",
+            "--remove-orphans",
+          ],
+          {
+            cwd: plan.repoRoot,
+            env: options.baseEnv,
+            label: `startup compose ${component.component}`,
+            timeoutMs: 900_000,
+          },
+        );
+        break;
+      } catch (error) {
+        writeComposeFailureDiagnostic({
+          args,
           cwd: plan.repoRoot,
           env: options.baseEnv,
-          label: `startup compose ${component.component}`,
-          timeoutMs: 900_000,
-        },
-      );
-    } catch (error) {
-      writeComposeFailureDiagnostic({
-        args,
-        cwd: plan.repoRoot,
-        env: options.baseEnv,
-        runRoot: options.runRoot,
-      });
-      throw error;
+          runRoot: options.runRoot,
+        });
+        const diagnostic = readComposeFailureDiagnostic(options.runRoot);
+        if (attempt === 0 && isVramAllocationFailureDiagnostic(diagnostic)) {
+          logStagingVram(
+            options.runRoot,
+            "compose-retry",
+            `kegagalan alokasi VRAM pada ${component.component}; membersihkan lalu mengulang`,
+          );
+          run("docker", [...args, "down", "-v", "--remove-orphans"], {
+            cwd: plan.repoRoot,
+            env: options.baseEnv,
+            label: `cleanup percobaan gagal ${component.component}`,
+            timeoutMs: 180_000,
+          });
+          continue;
+        }
+        const detail = [error instanceof Error ? error.message : String(error), diagnostic]
+          .filter(Boolean)
+          .join("\n");
+        throw new Error(detail);
+      }
     }
   }
   return plan;
@@ -2087,7 +2208,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       try {
         const logsDir = join(diagnosticRunRoot, "logs");
         mkdirSync(logsDir, { recursive: true, mode: 0o700 });
-        writeFileSync(join(logsDir, "staging-suite-error.log"), `${message}\n`, { mode: 0o600 });
+        const gpu = spawnSync(
+          "nvidia-smi",
+          [
+            "--query-gpu=index,memory.total,memory.used,memory.free",
+            "--format=csv,noheader,nounits",
+          ],
+          { encoding: "utf8", timeout: 15_000 },
+        );
+        const vram = `${typeof gpu.stdout === "string" ? gpu.stdout.trim() : ""}${
+          typeof gpu.stderr === "string" && gpu.stderr.trim() ? `\n${gpu.stderr.trim()}` : ""
+        }`;
+        writeFileSync(
+          join(logsDir, "staging-suite-error.log"),
+          `${message}${vram ? `\n--- vram ---\n${vram}` : ""}\n`,
+          { mode: 0o600 },
+        );
       } catch {
         void 0;
       }
