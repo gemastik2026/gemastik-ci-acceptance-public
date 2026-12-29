@@ -98,6 +98,24 @@ export async function loginPlatform(page: Page): Promise<void> {
   ]);
 }
 
+export async function openGovAgent(page: Page): Promise<void> {
+  const button = page.getByRole("button", { name: /buka percakapan gov-agent/i }).first();
+  await button.waitFor({ state: "visible", timeout: 30_000 });
+  await page.waitForFunction(
+    () => {
+      const target = Array.from(document.querySelectorAll("button")).find((candidate) =>
+        /buka percakapan gov-agent/i.test(candidate.getAttribute("aria-label") ?? ""),
+      );
+      if (!target) return false;
+      return Object.getOwnPropertyNames(target).some((name) => name.startsWith("__reactProps$"));
+    },
+    undefined,
+    { timeout: 30_000 },
+  );
+  await button.click();
+  await page.getByRole("dialog", { name: /gov-agent/i }).waitFor({ timeout: 30_000 });
+}
+
 export async function waitFor<T>(
   label: string,
   check: () => T | null | undefined | false | Promise<T | null | undefined | false>,
