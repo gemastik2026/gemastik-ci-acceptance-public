@@ -238,8 +238,8 @@ export function planCache(options: BuildOptions, matrix: Matrix, scope: string):
     }
     const quarantineRoot = path.resolve(options.cacheDir);
     const exportName = `${targetSlug}-${matrix.platform.replace(/\//g, "-")}`;
-    exportDir = path.join(quarantineRoot, exportName);
     if (writeToCache) {
+      exportDir = path.join(quarantineRoot, exportName);
       cacheArgs.push("--cache-to", `type=local,dest=${exportDir},mode=max`);
     }
     if (!metadataPath) {
