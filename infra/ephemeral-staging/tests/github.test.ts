@@ -365,8 +365,7 @@ void test("validateRunnerRequest menerima permintaan sah dan menolak jalur berba
   const label = deriveRunnerLabel({
     runId: RUN_ID,
     runAttempt: RUN_ATTEMPT,
-    jobId: JOB_ID,
-    nonce: "abc123",
+    nonce: "run-123456",
   });
   const policy = {
     repository: REPOSITORY,
@@ -446,9 +445,10 @@ void test("validateRunnerRequest menerima permintaan sah dan menolak jalur berba
     () => validateRunnerRequest({ ...request, labels: ["self-hosted"] }, policy),
     /Label unik/,
   );
+  assert.throws(() => deriveRunnerLabel({ runId: 1, runAttempt: 1, nonce: "pendek" }), /nonce/);
   assert.throws(
-    () => deriveRunnerLabel({ runId: 1, runAttempt: 1, jobId: "a b", nonce: "abcdef" }),
-    /job_id/,
+    () => deriveRunnerLabel({ runId: 1, runAttempt: 1, nonce: "nonce dengan spasi" }),
+    /nonce/,
   );
 });
 

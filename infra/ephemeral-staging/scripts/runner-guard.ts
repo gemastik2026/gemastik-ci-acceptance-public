@@ -20,7 +20,6 @@ import {
 export interface RunnerLabelInput {
   runId?: unknown;
   runAttempt?: unknown;
-  jobId?: unknown;
   nonce?: unknown;
 }
 
@@ -62,13 +61,12 @@ function recordValue(record: Record<string, unknown>, camel: string, snake: stri
   return record[snake];
 }
 
-export function deriveRunnerLabel({ runId, runAttempt, jobId, nonce }: RunnerLabelInput): string {
+export function deriveRunnerLabel({ runId, runAttempt, nonce }: RunnerLabelInput): string {
   const run = requirePositiveInteger(runId, "run_id");
   const attempt = requirePositiveInteger(runAttempt, "run_attempt");
-  const job = requirePositiveInteger(jobId, "job_id");
   const salt = requireString(nonce, "nonce");
-  if (!/^[A-Za-z0-9]{6,32}$/.test(salt)) fail("nonce label runner tidak valid");
-  const label = `gemastik-ephemeral-${String(run)}-${String(attempt)}-${String(job)}-${salt}`;
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(salt)) fail("nonce label runner tidak valid");
+  const label = `gemastik-ephemeral-${String(run)}-${String(attempt)}-${salt}`;
   if (label.length > 100) fail("Label runner melebihi 100 karakter");
   return label;
 }

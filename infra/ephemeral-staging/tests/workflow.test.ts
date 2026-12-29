@@ -226,7 +226,7 @@ function jobBlock(workflow: string, jobName: string): string {
 
 void test("job JIT staging hanya menunggu status lewat executable tetap image penerima", () => {
   const staging = jobBlock(workflows.ephemeral, "staging");
-  assert.match(staging, /permissions:\s*\{\}/);
+  assert.match(staging, /permissions:\s*\n\s+actions:\s*read/);
   assert.match(staging, /wait_command="\/opt\/gemastik-jit\/bin\/wait-for-status"/);
   assert.match(
     staging,
