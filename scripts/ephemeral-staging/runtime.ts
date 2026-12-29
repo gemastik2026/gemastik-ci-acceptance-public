@@ -858,6 +858,12 @@ export function buildStagingEnvironment(options: StagingEnvironmentOptions): Sta
   const modelCache = path.join(cacheRoot, "entries", "models");
   const env: Record<string, string> = {
     COMPOSE_PROJECT_NAME: `gemastik-${prefix}`,
+    NODE_ENV: "development",
+    ENVIRONMENT: "test",
+    PLATFORM_MCP_AGGREGATE_DEV: "true",
+    GOV_AGENT_MCP_APPS_ENABLED: "true",
+    GOV_AGENT_FORM_ENABLED: "true",
+    GOV_AGENT_FORM_AI_ENABLED: "false",
     STAGING_RUN_ID: options.identity.runId,
     STAGING_RUN_ATTEMPT: options.identity.runAttempt,
     STAGING_RUN_KEY: options.identity.runKey,
@@ -1077,6 +1083,19 @@ export function generateStagingOverrides(options: {
 
   const baseServices = collectComposeServiceNames(rootComposeFile);
   const effectiveServices = [...new Set([...baseServices, "ollama"])].sort();
+  const servicePorts: Record<string, { envKey: string; target: number }> = {
+    "platform-db": { envKey: "PLATFORM_DB_PORT", target: 5432 },
+    "platform-seaweedfs-s3": { envKey: "PLATFORM_SEAWEEDFS_PORT", target: 8333 },
+    "platform-api": { envKey: "PLATFORM_API_PORT", target: 4000 },
+    "platform-web": { envKey: "PLATFORM_WEB_PORT", target: 3000 },
+    "ppid-api": { envKey: "PPID_API_PORT", target: 8000 },
+    "ppid-web": { envKey: "PPID_WEB_PORT", target: 8080 },
+    "ppid-mcp-server": { envKey: "PPID_MCP_PORT", target: 8001 },
+    "dukcapil-api": { envKey: "DUKCAPIL_API_PORT", target: 8000 },
+    "dukcapil-mcp-server": { envKey: "DUKCAPIL_MCP_PORT", target: 8101 },
+    "dpmptsp-api": { envKey: "DPMPTSP_API_PORT", target: 8000 },
+    "dpmptsp-mcp-server": { envKey: "DPMPTSP_MCP_PORT", target: 8201 },
+  };
   const overrideFile = path.join(options.paths.configDir, "override-main.yml");
   const overrideLines: string[] = ["services:"];
   for (const serviceName of baseServices) {
@@ -1094,6 +1113,13 @@ export function generateStagingOverrides(options: {
         `    image: ${JSON.stringify(image)}`,
         `    pull_policy: never`,
         `    build: !reset null`,
+      );
+    }
+    const port = servicePorts[serviceName];
+    if (port) {
+      overrideLines.push(
+        `    ports: !override`,
+        `      - "127.0.0.1:\${${port.envKey}:?${port.envKey} wajib port loopback}:${String(port.target)}"`,
       );
     }
     if (serviceName === "platform-api") {
