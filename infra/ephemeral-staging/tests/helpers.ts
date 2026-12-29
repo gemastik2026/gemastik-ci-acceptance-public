@@ -8,6 +8,7 @@ import {
   makeCleanupEvidence,
   signEvidence,
 } from "../scripts/lib/evidence.ts";
+import { loadRunContract } from "../scripts/lib/identity.ts";
 
 export const SHA_A = "a".repeat(40);
 export const SHA_B = "b".repeat(40);
@@ -100,7 +101,7 @@ export interface StagingEvidence {
 export interface RunJobEvidence {
   id: number;
   name: string;
-  conclusion: string | null;
+  conclusion?: string | null;
 }
 
 export interface RunEvidence {
@@ -283,6 +284,7 @@ export function validStagingEvidence(overrides: Partial<StagingEvidence> = {}): 
 }
 
 export function validRunEvidence(overrides: Partial<RunEvidence> = {}): RunEvidence {
+  const requiredJobs = loadRunContract().requiredJobs;
   return {
     kind: "run-evidence",
     version: 2,
@@ -298,12 +300,13 @@ export function validRunEvidence(overrides: Partial<RunEvidence> = {}): RunEvide
     event: "schedule",
     actor: { id: 42, login: "ci[bot]" },
     conclusion: "success",
-    jobCount: 2,
-    expectedJobCount: 2,
-    jobs: [
-      { id: 1, name: "prepare", conclusion: "success" },
-      { id: 2, name: "release-validation", conclusion: "success" },
-    ],
+    jobCount: requiredJobs.length,
+    expectedJobCount: requiredJobs.length,
+    jobs: requiredJobs.map((name, index) => ({
+      id: index + 1,
+      name,
+      conclusion: "success",
+    })),
     ...overrides,
   };
 }
