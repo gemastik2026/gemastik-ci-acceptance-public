@@ -1034,10 +1034,6 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   setDefault("E2E_DUKCAPIL_MCP_URL", dukcapilMcpUrl);
   setDefault("E2E_DPMPTSP_API_URL", dpmptspApiUrl);
   setDefault("E2E_DPMPTSP_MCP_URL", dpmptspMcpUrl);
-  setDefault(
-    "E2E_CONTROLLED_PAGE_URL",
-    `http://controlled.synthetic.test/berita-${prepared.identity.runKey}`,
-  );
   setDefault("E2E_STATE_FILE", path.join(prepared.paths.runtimeDir, "e2e-state.json"));
   setDefault("E2E_DB_HOST", "127.0.0.1");
   setDefault("E2E_DB_PORT", get("PLATFORM_DB_PORT", "15432"));
@@ -1329,6 +1325,7 @@ export async function runHostWorker(options: HostWorkerOptions): Promise<HostWor
       owner: brokerOwner(runKey),
       ports,
       now: () => now(),
+      allowedExistingRunRootEntries: [state.receiverVm.vmName],
       ...(deps.commandRunner ? { runner: deps.commandRunner } : {}),
     });
     if (!existsSync(paths.candidateStageDir)) {

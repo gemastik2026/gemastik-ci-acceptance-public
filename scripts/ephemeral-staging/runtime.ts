@@ -577,14 +577,15 @@ export function plannedRunResources(
       createdAt: now,
     })),
     { kind: "composeProject", id: `gemastik-${prefix}`, createdAt: now },
-    { kind: "composeProject", id: `gemastik-${prefix}-platform`, createdAt: now },
-    { kind: "composeProject", id: `gemastik-${prefix}-ai`, createdAt: now },
-    { kind: "composeProject", id: `gemastik-${prefix}-firecrawl`, createdAt: now },
-    { kind: "composeProject", id: `gemastik-${prefix}-ollama`, createdAt: now },
     { kind: "builder", id: `gemastik-builder-${prefix}`, createdAt: now },
     { kind: "network", id: `gemastik-${prefix}-default`, createdAt: now },
+    { kind: "network", id: `gemastik-${prefix}-shared`, createdAt: now },
     { kind: "volume", id: `gemastik-${prefix}-platform-postgres`, createdAt: now },
     { kind: "volume", id: `gemastik-${prefix}-platform-seaweedfs`, createdAt: now },
+    { kind: "volume", id: `gemastik-${prefix}_ppid_postgres_data`, createdAt: now },
+    { kind: "volume", id: `gemastik-${prefix}_ppid_uploads`, createdAt: now },
+    { kind: "volume", id: `gemastik-${prefix}_dukcapil_data`, createdAt: now },
+    { kind: "volume", id: `gemastik-${prefix}_dpmptsp_data`, createdAt: now },
   ];
 }
 
@@ -598,6 +599,7 @@ export interface CreateRunInventoryOptions {
   ttlMs?: number | undefined;
   now?: (() => Date) | undefined;
   owner?: string | undefined;
+  allowedExistingRunRootEntries?: readonly string[] | undefined;
 }
 
 export interface CreateRunInventoryResult {
@@ -625,7 +627,42 @@ export function createRunInventory(options: CreateRunInventoryOptions): CreateRu
     rmSync(paths.inventoryFile, { force: true });
   }
   if (existsSync(paths.runRoot)) {
-    throw new RuntimeError(`Direktori run ${identity.runKey} sudah ada tanpa inventaris bersih`);
+    const allowed = new Set(options.allowedExistingRunRootEntries ?? []);
+    let allowedOnly = allowed.size > 0;
+    let runRootStat: ReturnType<typeof lstatSync> | null = null;
+    try {
+      runRootStat = lstatSync(paths.runRoot);
+    } catch {
+      allowedOnly = false;
+    }
+    if (
+      allowedOnly &&
+      runRootStat &&
+      (runRootStat.isSymbolicLink() || !runRootStat.isDirectory())
+    ) {
+      allowedOnly = false;
+    }
+    if (allowedOnly) {
+      for (const entry of readdirSorted(paths.runRoot)) {
+        if (!allowed.has(entry)) {
+          allowedOnly = false;
+          break;
+        }
+        try {
+          const entryStat = lstatSync(path.join(paths.runRoot, entry));
+          if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) {
+            allowedOnly = false;
+            break;
+          }
+        } catch {
+          allowedOnly = false;
+          break;
+        }
+      }
+    }
+    if (!allowedOnly) {
+      throw new RuntimeError(`Direktori run ${identity.runKey} sudah ada tanpa inventaris bersih`);
+    }
   }
   ensureDir(paths.stateRunDir, 0o700);
   const created = now();
@@ -998,22 +1035,6 @@ export function resolveComposeServiceImages(
   return result;
 }
 
-const STAGING_COMPOSE_COMPONENTS: Array<{
-  component: ComposeOverrideDocument["component"];
-  baseFile: string;
-  projectSuffix: string;
-}> = [
-  { component: "main", baseFile: "compose.yml", projectSuffix: "" },
-  { component: "platform", baseFile: "systems/platform/compose.yml", projectSuffix: "-platform" },
-  { component: "ai-plane", baseFile: "systems/ai-plane/compose.yml", projectSuffix: "-ai" },
-  {
-    component: "firecrawl",
-    baseFile: "systems/ai-plane/compose.firecrawl.yml",
-    projectSuffix: "-firecrawl",
-  },
-  { component: "ollama", baseFile: "", projectSuffix: "-ollama" },
-];
-
 function yamlKey(value: string): string {
   return /^[A-Za-z0-9_.-]+$/.test(value) ? value : JSON.stringify(value);
 }
@@ -1031,130 +1052,106 @@ export function generateStagingOverrides(options: {
     ...(options.imageMap ?? {}),
     ...(options.serviceImages ?? {}),
   });
-  const files: ComposeOverrideDocument[] = [];
-  const overrideFiles: Record<string, string> = {};
-  const components: StagingComposeComponentPlan[] = [];
-  for (const definition of STAGING_COMPOSE_COMPONENTS) {
-    const baseAbsolute =
-      definition.baseFile && existsSync(safeJoin(options.repoRoot, definition.baseFile))
-        ? safeJoin(options.repoRoot, definition.baseFile)
-        : "";
-    if (!baseAbsolute && definition.component !== "ollama") continue;
-    const projectName = `gemastik-${prefix}${definition.projectSuffix}`;
-    const overrideFile = path.join(options.paths.configDir, `override-${definition.component}.yml`);
-    const lines: string[] = [`name: ${yamlKey(projectName)}`];
-    const serviceLines: string[] = [];
-    const effectiveServices =
-      definition.component === "ollama"
-        ? ["ollama"]
-        : baseAbsolute
-          ? collectComposeServiceNames(baseAbsolute)
-          : [];
-    if (definition.component === "ollama") {
-      serviceLines.push(
-        `  ollama:`,
-        `    image: \${OLLAMA_IMAGE:?OLLAMA_IMAGE wajib image terpin}`,
-        `    restart: "no"`,
-        `    runtime: nvidia`,
-        `    gpus:`,
-        `      - driver: nvidia`,
-        `        device_ids: ["1"]`,
-        `        capabilities: ["gpu"]`,
-        `    environment:`,
-        `      OLLAMA_HOST: 0.0.0.0:11434`,
-        `      OLLAMA_MODELS: /models`,
-        `      OLLAMA_DEBUG: "0"`,
-        `    volumes:`,
-        `      - \${MODEL_CACHE_ROOT}:/models:ro`,
-        `      - ${options.paths.aiPlaneHome}/data/ollama:/root/.ollama`,
-        `    tmpfs: ["/tmp:size=1g"]`,
-        `    networks: [staging-ollama]`,
-        `    labels:`,
-        `      gemastik.ephemeral.run: ${options.identity.runKey}`,
-      );
-    } else if (baseAbsolute) {
-      for (const serviceName of effectiveServices) {
-        serviceLines.push(
-          `  ${yamlKey(serviceName)}:`,
-          `    restart: "no"`,
-          `    labels:`,
-          `      gemastik.ephemeral.run: ${options.identity.runKey}`,
-        );
-        const image = serviceImages[serviceName];
-        if (image) {
-          serviceLines.push(
-            `    image: ${JSON.stringify(image)}`,
-            `    pull_policy: never`,
-            `    build: !reset null`,
-          );
-        }
-      }
-    }
-    if (serviceLines.length > 0) {
-      lines.push("services:", ...serviceLines);
-    }
-    const parsedBase: unknown =
-      baseAbsolute && definition.component !== "ollama"
-        ? parseYaml(readFileSync(baseAbsolute, "utf8"))
-        : undefined;
-    const baseRecord = isRecord(parsedBase) ? parsedBase : {};
-    if (definition.component === "ollama") {
-      lines.push(
-        "networks:",
-        "  staging-ollama:",
-        `    name: ${yamlKey(`${projectName}-default`)}`,
-        `    internal: false`,
-      );
-    } else {
-      const baseVolumes = isRecord(baseRecord["volumes"]) ? baseRecord["volumes"] : {};
-      const volumeKeys = Object.keys(baseVolumes).sort();
-      if (definition.component === "platform") {
-        for (const key of ["platform_postgres_data", "platform_seaweedfs_data"]) {
-          if (!volumeKeys.includes(key)) volumeKeys.push(key);
-        }
-        volumeKeys.sort();
-      }
-      if (volumeKeys.length > 0) {
-        lines.push("volumes:");
-        for (const key of volumeKeys) {
-          lines.push(`  ${yamlKey(key)}:`, `    name: ${yamlKey(`${projectName}_${key}`)}`);
-        }
-      }
-      const baseNetworks = isRecord(baseRecord["networks"]) ? baseRecord["networks"] : {};
-      const networkKeys = Object.keys(baseNetworks).sort();
-      if (definition.component === "platform" && !networkKeys.includes("default")) {
-        networkKeys.push("default");
-      }
-      if (networkKeys.length > 0) {
-        lines.push("networks:");
-        for (const key of networkKeys) {
-          const networkEntry = baseNetworks[key];
-          const isInternal = isRecord(networkEntry) && networkEntry["internal"] === true;
-          lines.push(`  ${yamlKey(key)}:`, `    name: ${yamlKey(`${projectName}_${key}`)}`);
-          if (definition.component === "ai-plane" && isInternal) {
-            lines.push("    internal: true");
-          }
-        }
-      }
-    }
-    const content = `${lines.join("\n")}\n`;
-    atomicWriteFile(overrideFile, content, { mode: 0o600 });
-    files.push({
-      component: definition.component,
-      baseFile: definition.baseFile,
-      overrideFile,
-      projectName,
-    });
-    overrideFiles[definition.component] = overrideFile;
-    components.push({
-      component: definition.component,
-      baseFile: definition.baseFile,
-      overrideFile,
-      projectName,
-      projectSuffix: definition.projectSuffix,
-      services: effectiveServices,
-    });
+  const projectName = `gemastik-${prefix}`;
+  const includedFiles = ["compose.yml", "systems/ai-plane/compose.yml"]
+    .map((relativePath) => safeJoin(options.repoRoot, relativePath))
+    .filter((absolutePath) => existsSync(absolutePath));
+  if (includedFiles.length === 0) {
+    throw new RuntimeError("Berkas Compose staging tidak ditemukan");
   }
+  const rootComposeFile = path.join(options.paths.configDir, "compose-root.yml");
+  const rootLines = [
+    `name: ${yamlKey(projectName)}`,
+    "include:",
+    ...includedFiles.map((file) => `  - path: ${JSON.stringify(file)}`),
+    "networks:",
+    "  default:",
+    `    name: ${yamlKey(`${projectName}-default`)}`,
+    "  staging-shared:",
+    `    name: ${yamlKey(`${projectName}-shared`)}`,
+  ];
+  atomicWriteFile(rootComposeFile, `${rootLines.join("\n")}\n`, { mode: 0o600 });
+
+  const baseServices = collectComposeServiceNames(rootComposeFile);
+  const effectiveServices = [...new Set([...baseServices, "ollama"])].sort();
+  const overrideFile = path.join(options.paths.configDir, "override-main.yml");
+  const overrideLines: string[] = ["services:"];
+  for (const serviceName of baseServices) {
+    overrideLines.push(
+      `  ${yamlKey(serviceName)}:`,
+      `    restart: "no"`,
+      `    labels:`,
+      `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
+      `    networks:`,
+      `      - staging-shared`,
+    );
+    const image = serviceImages[serviceName];
+    if (image) {
+      overrideLines.push(
+        `    image: ${JSON.stringify(image)}`,
+        `    pull_policy: never`,
+        `    build: !reset null`,
+      );
+    }
+    if (serviceName === "platform-api") {
+      overrideLines.push(
+        `    environment:`,
+        `      NODE_ENV: development`,
+        `      PLATFORM_MCP_AGGREGATE_DEV: "true"`,
+      );
+    }
+  }
+  overrideLines.push(
+    `  ollama:`,
+    `    image: \${OLLAMA_IMAGE:?OLLAMA_IMAGE wajib image terpin}`,
+    `    restart: "no"`,
+    `    runtime: nvidia`,
+    `    gpus:`,
+    `      - driver: nvidia`,
+    `        device_ids: ["1"]`,
+    `        capabilities: ["gpu"]`,
+    `    ports:`,
+    `      - "127.0.0.1:\${OLLAMA_HOST_PORT:?OLLAMA_HOST_PORT wajib port loopback}:11434"`,
+    `    environment:`,
+    `      OLLAMA_HOST: 0.0.0.0:11434`,
+    `      OLLAMA_MODELS: /models`,
+    `      OLLAMA_DEBUG: "0"`,
+    `    volumes:`,
+    `      - \${MODEL_CACHE_ROOT}:/models:ro`,
+    `      - ${options.paths.aiPlaneHome}/data/ollama:/root/.ollama`,
+    `    tmpfs: ["/tmp:size=1g"]`,
+    `    networks:`,
+    `      - staging-shared`,
+    `    labels:`,
+    `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
+    `    healthcheck:`,
+    `      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]`,
+    `      interval: 5s`,
+    `      timeout: 5s`,
+    `      retries: 60`,
+    `      start_period: 10s`,
+  );
+  atomicWriteFile(overrideFile, `${overrideLines.join("\n")}\n`, { mode: 0o600 });
+
+  const files: ComposeOverrideDocument[] = [
+    {
+      component: "main",
+      baseFile: rootComposeFile,
+      overrideFile,
+      projectName,
+    },
+  ];
+  const overrideFiles: Record<string, string> = { main: overrideFile };
+  const components: StagingComposeComponentPlan[] = [
+    {
+      component: "main",
+      baseFile: rootComposeFile,
+      overrideFile,
+      projectName,
+      projectSuffix: "",
+      services: effectiveServices,
+    },
+  ];
   const plan: StagingComposePlan = {
     schemaVersion: 1,
     repoRoot: path.resolve(options.repoRoot),
@@ -2431,6 +2428,7 @@ export interface StartRunOptions {
   hostLockTtlMs?: number | undefined;
   owner?: string | undefined;
   now?: (() => Date) | undefined;
+  allowedExistingRunRootEntries?: readonly string[] | undefined;
   secrets?: SyntheticSecrets | undefined;
   ports?: Record<string, number> | undefined;
   backend?: RuntimeBackend | undefined;
@@ -2504,6 +2502,9 @@ export function createPreparedRun(options: StartRunOptions): StartedRun {
       ttlMs: options.ttlMs,
       now,
       owner: options.owner,
+      ...(options.allowedExistingRunRootEntries
+        ? { allowedExistingRunRootEntries: options.allowedExistingRunRootEntries }
+        : {}),
     });
     createdInventoryFile = created.inventoryFile;
     prepareRunDirectories(created.paths);

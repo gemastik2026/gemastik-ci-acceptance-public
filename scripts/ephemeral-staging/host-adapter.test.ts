@@ -828,8 +828,18 @@ async function setupWorkerSuccess(
     materializeCandidate: (input) => {
       materializeCalls += 1;
       assert.equal(input.token, "token-rahasia-verifier");
-      mkdirSync(input.targetDir, { recursive: true });
+      mkdirSync(path.join(input.targetDir, "systems", "ai-plane"), { recursive: true });
       writeFileSync(path.join(input.targetDir, "kandidat.txt"), "isi kandidat\n", "utf8");
+      writeFileSync(
+        path.join(input.targetDir, "compose.yml"),
+        "services:\n  dummy:\n    image: example:1\n",
+        "utf8",
+      );
+      writeFileSync(
+        path.join(input.targetDir, "systems", "ai-plane", "compose.yml"),
+        "services:\n  ai-dummy:\n    image: example:2\n",
+        "utf8",
+      );
     },
     provisionPreparedRun: (started) => {
       provisionCalls += 1;

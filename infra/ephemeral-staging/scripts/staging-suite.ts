@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import {
   chmodSync,
   closeSync,
@@ -357,6 +358,72 @@ function loopbackServiceUrl(
   return `http://127.0.0.1:${String(port)}${pathname}`;
 }
 
+function resolveStagingHostIp(env: NodeJS.ProcessEnv): string {
+  const result = spawnSync("ip", ["-4", "route", "get", "1.1.1.1"], {
+    encoding: "utf8",
+    env,
+    timeout: 10_000,
+  });
+  const match = /\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(result.stdout);
+  const ip = match?.[1] ?? "";
+  const octets = ip.split(".").map(Number);
+  if (
+    result.status !== 0 ||
+    octets.length !== 4 ||
+    octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255) ||
+    octets[0] === 0 ||
+    octets[0] === 127
+  ) {
+    fail("Alamat IP host staging tidak dapat ditentukan");
+  }
+  return ip;
+}
+
+interface StagingControlledPageServer {
+  url: string;
+  close: () => Promise<void>;
+}
+
+async function startStagingControlledPageServer(
+  runKey: string,
+  hostIp: string,
+): Promise<StagingControlledPageServer> {
+  const token = `PUBLIK-SINTETIS-${runKey.toUpperCase()}`;
+  const html = [
+    '<!doctype html><html lang="id"><head><meta charset="utf-8" />',
+    `<title>Berita Kendali Sintetis ${runKey}</title>`,
+    `<meta name="description" content="Halaman uji terkendali ${token}" />`,
+    "</head><body><main>",
+    "<h1>Berita Kendali Sintetis</h1>",
+    `<p>Penanda halaman: ${token}.</p>`,
+    "<p>Konten ini disajikan oleh server halaman yang dikendalikan tim pengujian.</p>",
+    "</main></body></html>",
+  ].join("");
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    response.end(html);
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "0.0.0.0", () => {
+      resolveListen();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    fail("Port halaman terkendali staging tidak tersedia");
+  }
+  return {
+    url: `http://${hostIp}:${String(address.port)}/berita-${runKey}`,
+    close: () =>
+      new Promise<void>((resolveClose) => {
+        server.close(() => {
+          resolveClose();
+        });
+      }),
+  };
+}
+
 export interface BuildE2eEnvironmentOptions {
   baseEnv: NodeJS.ProcessEnv;
   runtimeEnv: Record<string, string>;
@@ -693,8 +760,16 @@ function startStagingCompose(options: {
   for (const component of plan.components) {
     const imageOverride = buildComposeImageOverrideYaml(component.services, options.serviceImages);
     const args = ["compose", "-p", component.projectName, "--env-file", plan.envFile];
-    if (component.baseFile) args.push("-f", component.baseFile);
-    args.push("-f", component.overrideFile);
+    if (component.baseFile) {
+      const baseFile = isAbsolute(component.baseFile)
+        ? component.baseFile
+        : resolve(plan.repoRoot, component.baseFile);
+      args.push("-f", baseFile);
+    }
+    const overrideFile = isAbsolute(component.overrideFile)
+      ? component.overrideFile
+      : resolve(plan.repoRoot, component.overrideFile);
+    args.push("-f", overrideFile);
     if (imageOverride) {
       const imageOverrideFile = join(configDir, `override-images-${component.component}.yml`);
       writeFileSync(imageOverrideFile, imageOverride, { mode: 0o600 });
@@ -854,6 +929,56 @@ function run(command: string, args: readonly string[], options: ListRunOptions):
   return { stdout, durationMs };
 }
 
+function runAsync(
+  command: string,
+  args: readonly string[],
+  options: ListRunOptions,
+): Promise<ListRunResult> {
+  return new Promise((resolveRun, rejectRun) => {
+    const started = Date.now();
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+    });
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    let settled = false;
+    const finish = (error: Error | undefined, status: number | null): void => {
+      if (settled) return;
+      settled = true;
+      const stdout = stdoutChunks.join("");
+      const stderr = stderrChunks.join("");
+      if (stdout) process.stdout.write(redactOutput(stdout, options.env));
+      if (stderr) process.stderr.write(redactOutput(stderr, options.env));
+      if (error) {
+        rejectRun(error);
+        return;
+      }
+      if (status !== 0) {
+        rejectRun(new Error(`${options.label ?? command} gagal dengan kode ${String(status)}`));
+        return;
+      }
+      resolveRun({ stdout, durationMs: Date.now() - started });
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderrChunks.push(chunk);
+    });
+    child.once("error", (error) => {
+      finish(error, null);
+    });
+    child.once("close", (status) => {
+      finish(undefined, status);
+    });
+  });
+}
+
 function parseJsonOutput(text: string, label: string): unknown {
   const trimmed = text.trim();
   if (!trimmed) fail(`${label} tidak menghasilkan JSON`);
@@ -972,7 +1097,7 @@ export function verifyE2eReport(
   return checks;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const runRoot = resolve(requireArg(args, "run-root"));
   const candidateDir = resolve(requireArg(args, "candidate-dir"));
@@ -1268,11 +1393,20 @@ function main(): void {
     ],
     { cwd: mirrorRoot, env: baseEnv, label: "verifikasi model runtime" },
   );
-  run(node, [join(mirrorRoot, "e2e", "synthetic", "run.ts")], {
-    cwd: mirrorRoot,
-    env: e2eEnv,
-    label: "E2E sintetis",
-  });
+  const controlledPage = await startStagingControlledPageServer(
+    runKey,
+    resolveStagingHostIp(baseEnv),
+  );
+  try {
+    e2eEnv["E2E_CONTROLLED_PAGE_URL"] = controlledPage.url;
+    await runAsync(node, [join(mirrorRoot, "e2e", "synthetic", "run.ts")], {
+      cwd: mirrorRoot,
+      env: e2eEnv,
+      label: "E2E sintetis",
+    });
+  } finally {
+    await controlledPage.close();
+  }
   verifyCandidateHead(candidateDir, "HEAD checkout kandidat setelah E2E");
   verifyRunningImages();
   const checkConfig = parseJson(
@@ -1344,10 +1478,8 @@ function main(): void {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  try {
-    main();
-  } catch {
+  main().catch(() => {
     console.error("[staging-suite] suite staging gagal");
     process.exitCode = 1;
-  }
+  });
 }
