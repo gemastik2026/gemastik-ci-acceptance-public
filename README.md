@@ -170,7 +170,9 @@ serta wrapper empat fixed command dan `ssh-dispatch` di
 dari pengendali tepercaya tetapi membuat ulang seluruh workspace link agar
 menunjuk source kandidat `S`. Startup Compose staging memeriksa ulang
 kapasitas VRAM GPU runtime dan mengulang sekali setelah cleanup hanya untuk
-kegagalan alokasi VRAM yang terdeteksi. Supervisor SSH memakai akun `gemastik-sv`
+kegagalan alokasi VRAM yang terdeteksi. Healthcheck PostgreSQL staging
+memverifikasi koneksi TCP terautentikasi, dan diagnostik kegagalan disanitasi
+serta disimpan di direktori state run sebelum cleanup. Supervisor SSH memakai akun `gemastik-sv`
 dengan forced command, sedangkan runtime GPU memakai Docker rootless terpisah
 pada socket Unix `gemastik-rt`. Relay egress dan hasil dipasang dari
 `infra/ephemeral-staging/relays/` ke `/opt/gemastik-ephemeral/relays/` dan
