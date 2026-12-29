@@ -36,6 +36,7 @@ import {
 import {
   cleanupInventoryResources,
   createDockerCleanupAdapter,
+  createRunInventory,
   generateStagingOverrides,
   getHostQuarantine,
   heartbeatHostLock,
@@ -635,13 +636,45 @@ void test("Identitas run, inventaris, kunci host, dan provisioning dicatat sebel
     releaseHostLock(lock);
     assert.equal(existsSync(started.overrides.overrideFiles["main"] ?? ""), true);
     assert.ok(
-      readFileSync(started.overrides.overrideFiles["ollama"] ?? "", "utf8").includes(
-        "staging-ollama",
+      readFileSync(started.overrides.overrideFiles["main"] ?? "", "utf8").includes(
+        "staging-shared",
       ),
     );
     assert.ok(
       started.overrides.files.every((file) => !file.projectName.includes("gemastik_default")),
     );
+  });
+});
+
+void test("Inventaris run menerima direktori VM penerima yang dibuat launcher", () => {
+  withTemp("ephemeral-launcher-dir-", (root) => {
+    const stateRoot = path.join(root, "state");
+    const workRoot = path.join(root, "runs");
+    const identity = validateRunIdentity("31", 1);
+    const runRoot = path.join(workRoot, identity.runKey);
+    const vmName = "gemastik-jit-31-1-abc";
+    mkdirSync(path.join(runRoot, vmName), { recursive: true });
+    assert.throws(
+      () =>
+        createRunInventory({
+          stateRoot,
+          workRoot,
+          runId: "31",
+          runAttempt: 1,
+          sha: SHA_A,
+        }),
+      /tanpa inventaris bersih/,
+    );
+    const created = createRunInventory({
+      stateRoot,
+      workRoot,
+      runId: "31",
+      runAttempt: 1,
+      sha: SHA_A,
+      allowedExistingRunRootEntries: [vmName],
+    });
+    assert.equal(existsSync(created.inventoryFile), true);
+    assert.equal(existsSync(path.join(runRoot, vmName)), true);
   });
 });
 
@@ -806,14 +839,18 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       identity,
       environment,
     });
-    assert.equal(overrides.files.length, 5);
+    assert.equal(overrides.files.length, 1);
     const main = readFileSync(overrides.overrideFiles["main"] ?? "", "utf8");
-    assert.ok(main.includes("gemastik-777-2"));
-    const platform = readFileSync(overrides.overrideFiles["platform"] ?? "", "utf8");
-    assert.ok(platform.includes("platform_postgres_data"));
-    assert.ok(platform.includes("platform_seaweedfs_data"));
-    assert.ok(platform.includes("gemastik-777-2-platform_platform_postgres_data"));
-    assert.ok(!platform.includes("gemastik_default"));
+    assert.ok(main.includes("gemastik.ephemeral.run: 777-2"));
+    assert.ok(main.includes("staging-shared"));
+    assert.ok(main.includes("NODE_ENV: development"));
+    assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
+    assert.ok(main.includes("127.0.0.1:${OLLAMA_HOST_PORT:?"));
+    assert.ok(!main.includes("gemastik_default"));
+    const rootCompose = readFileSync(path.join(paths.configDir, "compose-root.yml"), "utf8");
+    assert.ok(rootCompose.includes("gemastik-777-2"));
+    assert.ok(rootCompose.includes("gemastik-777-2-default"));
+    assert.ok(rootCompose.includes("gemastik-777-2-shared"));
     const mapped = generateStagingOverrides({
       repoRoot: process.cwd(),
       paths,
@@ -830,20 +867,19 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(mainMapped.includes('image: "gemastik-ci-ppid-api:777-2-def"'));
     assert.ok(mainMapped.includes("pull_policy: never"));
     assert.ok(mainMapped.includes("build: !reset null"));
-    const platformMapped = readFileSync(mapped.overrideFiles["platform"] ?? "", "utf8");
-    assert.ok(platformMapped.includes('image: "gemastik-ci-platform-api:777-2-abc"'));
-    assert.ok(!platformMapped.includes("ppid-api"));
-    const ollamaMapped = readFileSync(mapped.overrideFiles["ollama"] ?? "", "utf8");
-    assert.ok(!ollamaMapped.includes("gemastik-ci-platform-api"));
-    assert.ok(ollamaMapped.includes("${MODEL_CACHE_ROOT}:/models:ro"));
-    assert.ok(ollamaMapped.includes("runtime: nvidia"));
-    assert.ok(ollamaMapped.includes('device_ids: ["1"]'));
+    const ollamaBlock = mainMapped.slice(mainMapped.indexOf("  ollama:\n"));
+    assert.ok(ollamaBlock.length > 0);
+    assert.ok(!ollamaBlock.includes("gemastik-ci-platform-api"));
+    assert.ok(ollamaBlock.includes("${MODEL_CACHE_ROOT}:/models:ro"));
+    assert.ok(ollamaBlock.includes("runtime: nvidia"));
+    assert.ok(ollamaBlock.includes('device_ids: ["1"]'));
     const plan: unknown = JSON.parse(
       readFileSync(path.join(paths.configDir, "compose-plan.json"), "utf8"),
     );
     assert.ok(isRecord(plan));
     const components = plan["components"];
     assert.ok(Array.isArray(components));
+    assert.equal(components.length, 1);
     const mainPlan = components.find(
       (entry: unknown): entry is Record<string, unknown> =>
         isRecord(entry) && entry["component"] === "main",
@@ -853,6 +889,7 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(Array.isArray(mainServices));
     assert.ok(mainServices.includes("platform-api"));
     assert.ok(mainServices.includes("ppid-api"));
+    assert.ok(mainServices.includes("ollama"));
   });
 });
 
