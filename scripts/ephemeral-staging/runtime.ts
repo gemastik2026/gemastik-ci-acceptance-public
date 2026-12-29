@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -802,7 +802,7 @@ export function generateSyntheticSecrets(): SyntheticSecrets {
     platformStorageSecretKey: randomToken(32),
     internalApiToken: randomToken(32),
     lightragServiceToken: randomToken(32),
-    lightragSigningSecret: randomToken(32),
+    lightragSigningSecret: randomBytes(32).toString("base64"),
     dukcapilIntegrationToken: randomToken(32),
     dukcapilAdminPassword: randomToken(24),
     dukcapilSessionSecret: randomToken(32),
@@ -882,6 +882,9 @@ export function buildStagingEnvironment(options: StagingEnvironmentOptions): Sta
     DPMPTSP_API_PORT: String(ports["dpmptsp-api"] ?? 14003),
     DPMPTSP_MCP_PORT: String(ports["dpmptsp-mcp"] ?? 14103),
     OLLAMA_BASE_URL: "http://ollama:11434",
+    AI_PLANE_OLLAMA_URL: "http://host.docker.internal:11434",
+    AI_PLANE_SERVICE_TOKEN: secrets.lightragServiceToken,
+    AI_PLANE_SIGNING_SECRET: secrets.lightragSigningSecret,
     OLLAMA_MODEL: "gemma4:26b",
     OLLAMA_EMBEDDING_MODEL: "bge-m3",
     OLLAMA_HOST_PORT: String(ports["ollama"] ?? 11434),
@@ -903,13 +906,13 @@ export function buildStagingEnvironment(options: StagingEnvironmentOptions): Sta
     DUKCAPIL_ADMIN_USERNAME: `admin_${prefix}`,
     DUKCAPIL_ADMIN_PASSWORD: secrets.dukcapilAdminPassword,
     DUKCAPIL_SESSION_SECRET: secrets.dukcapilSessionSecret,
-    DUKCAPIL_DATABASE_URL: `sqlite:////var/lib/dukcapil/${databaseNames.dukcapil}.db`,
+    DUKCAPIL_DATABASE_URL: `sqlite:////data/${databaseNames.dukcapil}.db`,
     DUKCAPIL_MCP_ACCESS_TOKEN: `mcp-${randomToken(24)}`,
     DPMPTSP_INTEGRATION_TOKEN: secrets.dpmptspIntegrationToken,
     DPMPTSP_ADMIN_USERNAME: `admin_${prefix}`,
     DPMPTSP_ADMIN_PASSWORD: secrets.dpmptspAdminPassword,
     DPMPTSP_SESSION_SECRET: secrets.dpmptspSessionSecret,
-    DPMPTSP_DATABASE_URL: `sqlite:////var/lib/dpmptsp/${databaseNames.dpmptsp}.db`,
+    DPMPTSP_DATABASE_URL: `sqlite:////data/${databaseNames.dpmptsp}.db`,
     DPMPTSP_MCP_ACCESS_TOKEN: `mcp-${randomToken(24)}`,
     PPID_INTEGRATION_TOKEN: secrets.ppidIntegrationToken,
     PPID_ADMIN_USERNAME: `admin_${prefix}`,
@@ -1100,6 +1103,9 @@ export function generateStagingOverrides(options: {
         `      PLATFORM_MCP_AGGREGATE_DEV: "true"`,
       );
     }
+    if (serviceName === "lightrag-adapter") {
+      overrideLines.push(`    extra_hosts: !reset []`);
+    }
   }
   overrideLines.push(
     `  ollama:`,
@@ -1121,7 +1127,9 @@ export function generateStagingOverrides(options: {
     `      - ${options.paths.aiPlaneHome}/data/ollama:/root/.ollama`,
     `    tmpfs: ["/tmp:size=1g"]`,
     `    networks:`,
-    `      - staging-shared`,
+    `      staging-shared:`,
+    `        aliases:`,
+    `          - host.docker.internal`,
     `    labels:`,
     `      gemastik.ephemeral.run: ${yamlKey(options.identity.runKey)}`,
     `    healthcheck:`,

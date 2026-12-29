@@ -832,6 +832,22 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     });
     assert.ok(environment.secrets.postgresPassword.length >= 32);
     assert.notEqual(environment.secrets.postgresPassword, "govagent");
+    assert.equal(Buffer.from(environment.secrets.lightragSigningSecret, "base64").length, 32);
+    assert.equal(
+      Buffer.from(environment.secrets.lightragSigningSecret, "base64").toString("base64"),
+      environment.secrets.lightragSigningSecret,
+    );
+    assert.equal(
+      environment.env["AI_PLANE_SERVICE_TOKEN"],
+      environment.secrets.lightragServiceToken,
+    );
+    assert.equal(
+      environment.env["AI_PLANE_SIGNING_SECRET"],
+      environment.secrets.lightragSigningSecret,
+    );
+    assert.equal(environment.env["AI_PLANE_OLLAMA_URL"], "http://host.docker.internal:11434");
+    assert.ok((environment.env["DUKCAPIL_DATABASE_URL"] ?? "").startsWith("sqlite:////data/"));
+    assert.ok((environment.env["DPMPTSP_DATABASE_URL"] ?? "").startsWith("sqlite:////data/"));
     assert.equal(environment.databaseNames.platform.includes("777-2"), true);
     const overrides = generateStagingOverrides({
       repoRoot: process.cwd(),
@@ -845,6 +861,8 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(main.includes("staging-shared"));
     assert.ok(main.includes("NODE_ENV: development"));
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
+    assert.ok(main.includes("extra_hosts: !reset []"));
+    assert.ok(main.includes("- host.docker.internal"));
     assert.ok(main.includes("127.0.0.1:${OLLAMA_HOST_PORT:?"));
     assert.ok(!main.includes("gemastik_default"));
     const rootCompose = readFileSync(path.join(paths.configDir, "compose-root.yml"), "utf8");
