@@ -2810,6 +2810,9 @@ export function createDockerCleanupAdapter(
     removeRunImages: (runKey) => {
       const removed: string[] = [];
       const residue: string[] = [];
+      if (!/^[1-9][0-9]*-[1-9][0-9]*$/.test(runKey)) {
+        return { removed, residue: ["image-list:runKey tidak valid"] };
+      }
       const listed = runner.run("docker", ["images", "--format", "{{.Repository}}:{{.Tag}}"], {
         timeoutMs: 30_000,
       });
@@ -2819,14 +2822,19 @@ export function createDockerCleanupAdapter(
           residue: [`image-list:${(listed.stderr || listed.stdout || "gagal").trim().slice(-500)}`],
         };
       }
-      const pattern = new RegExp(
-        `^gemastik-ci-[A-Za-z0-9_.-]+:${runKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{40}$`,
-      );
+      const tagPrefix = `${runKey}-`;
       for (const reference of listed.stdout
         .split(/\r?\n/)
         .map((entry) => entry.trim())
         .filter(Boolean)) {
-        if (!pattern.test(reference)) continue;
+        const separator = reference.lastIndexOf(":");
+        if (separator <= 0) continue;
+        const repository = reference.slice(0, separator);
+        const tag = reference.slice(separator + 1);
+        if (!/^gemastik-ci-[A-Za-z0-9_.-]+$/.test(repository)) continue;
+        if (!tag.startsWith(tagPrefix)) continue;
+        const sha = tag.slice(tagPrefix.length);
+        if (!/^[0-9a-f]{40}$/.test(sha)) continue;
         const result = runner.run("docker", ["image", "rm", "-f", reference], {
           timeoutMs: 120_000,
         });
