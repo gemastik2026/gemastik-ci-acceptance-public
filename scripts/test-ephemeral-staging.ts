@@ -110,6 +110,7 @@ import {
   validateCacheReference,
 } from "./ci/build-image.ts";
 import {
+  allocateStagingLoopbackPorts,
   linkStagingModelCache,
   linkStagingPlaywrightCache,
 } from "./ephemeral-staging/host-worker.ts";
@@ -888,6 +889,18 @@ void test("Cache model staging dipetakan ke AI_PLANE_HOME/data/models secara ama
       linkStagingModelCache({ aiPlaneHome: aiPlaneHome, modelCacheRoot: "relatif" });
     }, /path absolut/);
   });
+});
+
+void test("Port loopback staging dialokasikan unik per run", async () => {
+  const ports = await allocateStagingLoopbackPorts();
+  const values = Object.values(ports);
+  assert.equal(values.length, 14);
+  assert.equal(new Set(values).size, values.length);
+  for (const port of values) {
+    assert.equal(Number.isInteger(port) && port > 0 && port <= 65535, true);
+  }
+  assert.equal("ollama" in ports, true);
+  assert.equal("platform-api" in ports, true);
 });
 
 void test("Cache Playwright staging dipetakan ke cache bersama secara aman", () => {
