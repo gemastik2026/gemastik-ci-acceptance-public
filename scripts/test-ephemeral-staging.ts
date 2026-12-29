@@ -855,6 +855,13 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.equal(environment.env["OLLAMA_BASE_URL"], "http://host.docker.internal:11434");
     assert.equal(environment.env["STAGING_OLLAMA_MODE"], "host");
     assert.equal(environment.env["STAGING_OLLAMA_TAGS_URL"], "http://127.0.0.1:11434/api/tags");
+    assert.equal(environment.env["LIGHTRAG_POSTGRES_USER"], "lightrag");
+    assert.equal(environment.env["LIGHTRAG_POSTGRES_DB"], "lightrag");
+    assert.ok(environment.secrets.lightragPostgresPassword.length >= 32);
+    assert.notEqual(
+      environment.secrets.lightragPostgresPassword,
+      environment.secrets.postgresPassword,
+    );
     assert.equal(environment.env["OLLAMA_HOST_PORT"], undefined);
     assert.equal(environment.env["OLLAMA_IMAGE"], undefined);
     assert.equal(environment.env["NODE_ENV"], "development");
@@ -880,6 +887,14 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
     assert.ok(main.includes('  lightrag-postgres:\n    restart: "no"'));
     assert.ok(main.includes('    user: "0:0"'));
+    assert.ok(main.includes("POSTGRES_HOST: lightrag-postgres"));
+    assert.ok(main.includes("${LIGHTRAG_POSTGRES_PASSWORD:?LIGHTRAG_POSTGRES_PASSWORD wajib}"));
+    assert.ok(
+      main.includes("POSTGRES_DATABASE: ${LIGHTRAG_POSTGRES_DB:?LIGHTRAG_POSTGRES_DB wajib}"),
+    );
+    assert.ok(main.includes('ALLOW_LOCAL_WEBHOOKS: "true"'));
+    assert.ok(main.includes("tmpfs: !override"));
+    assert.ok(main.includes("/usr/src/app/systems/platform/web/.next/cache:size=128m,mode=1777"));
     assert.ok(main.includes("extra_hosts: !override"));
     assert.ok(main.includes('- "host.docker.internal:192.0.2.10"'));
     assert.ok(!main.includes("extra_hosts: !reset []"));

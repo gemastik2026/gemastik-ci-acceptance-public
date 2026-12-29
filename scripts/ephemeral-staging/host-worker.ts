@@ -1074,6 +1074,7 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   setDefault("COOKIE_SAMESITE", "lax");
   setDefault("PPID_INTEGRATION_RATE_PER_MINUTE", "1000");
   setDefault("PPID_INTEGRATION_BURST", "1000");
+  setDefault("PPID_MCP_RATE_LIMIT_PER_MINUTE", "1000");
   setDefault("PPID_MCP_ALLOWED_ORIGINS", "");
   setDefault("DUKCAPIL_ADMIN_ORIGINS", dukcapilApiUrl);
   setDefault("DUKCAPIL_COOKIE_SECURE", "false");

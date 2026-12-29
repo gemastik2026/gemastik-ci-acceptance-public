@@ -813,6 +813,7 @@ export function prepareRunDirectories(paths: RunPaths): void {
 
 export interface SyntheticSecrets {
   postgresPassword: string;
+  lightragPostgresPassword: string;
   platformStorageAccessKey: string;
   platformStorageSecretKey: string;
   internalApiToken: string;
@@ -835,6 +836,7 @@ export interface SyntheticSecrets {
 export function generateSyntheticSecrets(): SyntheticSecrets {
   return {
     postgresPassword: randomToken(32),
+    lightragPostgresPassword: randomToken(32),
     platformStorageAccessKey: `stg-${randomToken(16)}`,
     platformStorageSecretKey: randomToken(32),
     internalApiToken: randomToken(32),
@@ -937,6 +939,9 @@ export function buildStagingEnvironment(options: StagingEnvironmentOptions): Sta
     POSTGRES_USER: "govagent",
     POSTGRES_PASSWORD: secrets.postgresPassword,
     POSTGRES_DB: databaseNames.platform,
+    LIGHTRAG_POSTGRES_USER: "lightrag",
+    LIGHTRAG_POSTGRES_PASSWORD: secrets.lightragPostgresPassword,
+    LIGHTRAG_POSTGRES_DB: "lightrag",
     STORAGE_ACCESS_KEY: secrets.platformStorageAccessKey,
     STORAGE_SECRET_KEY: secrets.platformStorageSecretKey,
     INTERNAL_API_TOKEN: secrets.internalApiToken,
@@ -1173,6 +1178,28 @@ export function generateStagingOverrides(options: {
         `    environment:`,
         `      NODE_ENV: development`,
         `      PLATFORM_MCP_AGGREGATE_DEV: "true"`,
+      );
+    }
+    if (serviceName === "platform-web") {
+      overrideLines.push(
+        `    tmpfs: !override`,
+        `      - "/tmp:size=768m,mode=1777"`,
+        `      - "/usr/src/app/systems/platform/web/.next/cache:size=128m,mode=1777"`,
+      );
+    }
+    if (serviceName === "firecrawl-playwright") {
+      overrideLines.push(`    environment:`, `      ALLOW_LOCAL_WEBHOOKS: "true"`);
+    }
+    if (serviceName === "lightrag-postgres" || serviceName === "lightrag-adapter") {
+      overrideLines.push(
+        `    environment:`,
+        `      POSTGRES_HOST: lightrag-postgres`,
+        `      POSTGRES_PORT: "5432"`,
+        `      POSTGRES_USER: \${LIGHTRAG_POSTGRES_USER:?LIGHTRAG_POSTGRES_USER wajib}`,
+        `      POSTGRES_PASSWORD: \${LIGHTRAG_POSTGRES_PASSWORD:?LIGHTRAG_POSTGRES_PASSWORD wajib}`,
+        `      POSTGRES_DATABASE: \${LIGHTRAG_POSTGRES_DB:?LIGHTRAG_POSTGRES_DB wajib}`,
+        `      POSTGRES_DB: \${LIGHTRAG_POSTGRES_DB:?LIGHTRAG_POSTGRES_DB wajib}`,
+        `      POSTGRES_MAX_CONNECTIONS: "20"`,
       );
     }
     if (serviceName === "lightrag-postgres") {
