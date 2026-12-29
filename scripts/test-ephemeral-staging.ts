@@ -789,6 +789,12 @@ void test("Validasi Compose menolak socket host, mount terlarang, dan data produ
       { runRoot, approvedReadOnlyCacheRoots: [cacheRoot] },
     );
     assert.equal(hostNet.ok, false);
+    const extraNetwork = validateComposeConfig(
+      { services: { app: { networks: { default: null, "staging-shared": null } } } },
+      { runRoot, approvedReadOnlyCacheRoots: [cacheRoot] },
+    );
+    assert.equal(extraNetwork.ok, false);
+    assert.ok(extraNetwork.errors.some((entry) => /staging-shared/.test(entry)));
     const prodData = validateComposeConfig(
       {
         services: {
@@ -868,7 +874,8 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.equal(overrides.files.length, 1);
     const main = readFileSync(overrides.overrideFiles["main"] ?? "", "utf8");
     assert.ok(main.includes("gemastik.ephemeral.run: 777-2"));
-    assert.ok(main.includes("staging-shared"));
+    assert.ok(main.includes("networks: !override"));
+    assert.ok(main.includes("- staging-shared"));
     assert.ok(main.includes("NODE_ENV: development"));
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
     assert.ok(main.includes('  lightrag-postgres:\n    restart: "no"'));
