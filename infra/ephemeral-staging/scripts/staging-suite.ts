@@ -1313,7 +1313,17 @@ function runAsync(
         return;
       }
       if (status !== 0) {
-        rejectRun(new Error(`${options.label ?? command} gagal dengan kode ${String(status)}`));
+        const detail = redactOutput(
+          [stdout.trim(), stderr.trim()].filter(Boolean).join("\n"),
+          options.env,
+        )
+          .trim()
+          .slice(-3000);
+        rejectRun(
+          new Error(
+            `${options.label ?? command} gagal dengan kode ${String(status)}${detail ? `\n${detail}` : ""}`,
+          ),
+        );
         return;
       }
       resolveRun({ stdout, durationMs: Date.now() - started });
