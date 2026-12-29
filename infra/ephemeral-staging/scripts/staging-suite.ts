@@ -1383,8 +1383,12 @@ async function verifyHostOllama(options: {
     "const post=async(p,b)=>{const r=await fetch(base+p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b),signal});if(!r.ok)throw new Error('HTTP '+r.status);return r.json();};",
     "const version=await get('/api/version');",
     "const tags=await get('/api/tags');",
-    `const embed=await post('/api/embed',{model:${JSON.stringify(embeddingModel)},input:'staging host ollama probe'});`,
-    `const chat=await post('/api/chat',{model:${JSON.stringify(chatModel)},messages:[{role:'user',content:'Balas satu kata: siap'}],stream:false,options:{num_predict:1,temperature:0}});`,
+    "const embed=await post('/api/embed',{model:" +
+      JSON.stringify(embeddingModel) +
+      ",input:'staging host ollama probe'});",
+    "const chat=await post('/api/chat',{model:" +
+      JSON.stringify(chatModel) +
+      ",messages:[{role:'user',content:'Balas satu kata: siap'}],stream:false,options:{num_predict:1,temperature:0}});",
     "const dims=Array.isArray(embed.embeddings)&&Array.isArray(embed.embeddings[0])?embed.embeddings[0].length:0;",
     "const content=chat&&chat.message&&typeof chat.message.content==='string'?chat.message.content:'';",
     "process.stdout.write(JSON.stringify({version:version.version,modelCount:Array.isArray(tags.models)?tags.models.length:0,embeddingDimensions:dims,chatResponded:content.length>0}));",
@@ -1397,16 +1401,17 @@ async function verifyHostOllama(options: {
     timeoutMs: 300_000,
   });
   const probe = parseJsonOutput(probeResult.stdout, "probe Ollama host");
+  if (!isRecord(probe)) fail("Probe inferensi dan embedding Ollama host tidak valid");
+  const { chatResponded, embeddingDimensions, modelCount, version: probeVersion } = probe;
   if (
-    !isRecord(probe) ||
-    probe["chatResponded"] !== true ||
-    typeof probe["embeddingDimensions"] !== "number" ||
-    !Number.isSafeInteger(probe["embeddingDimensions"]) ||
-    probe["embeddingDimensions"] <= 0 ||
-    typeof probe["modelCount"] !== "number" ||
-    !Number.isSafeInteger(probe["modelCount"]) ||
-    probe["modelCount"] < lockModels.length ||
-    probe["version"] !== serverVersion
+    chatResponded !== true ||
+    typeof embeddingDimensions !== "number" ||
+    !Number.isSafeInteger(embeddingDimensions) ||
+    embeddingDimensions <= 0 ||
+    typeof modelCount !== "number" ||
+    !Number.isSafeInteger(modelCount) ||
+    modelCount < lockModels.length ||
+    probeVersion !== serverVersion
   ) {
     fail("Probe inferensi dan embedding Ollama host dari container tidak valid");
   }
@@ -1418,8 +1423,8 @@ async function verifyHostOllama(options: {
     containerProbe: {
       reachable: true,
       version: serverVersion,
-      modelCount: probe["modelCount"],
-      embeddingDimensions: probe["embeddingDimensions"],
+      modelCount,
+      embeddingDimensions,
       chatResponded: true,
     },
     inferenceVerified: true,
