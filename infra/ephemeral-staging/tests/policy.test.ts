@@ -17,6 +17,7 @@ import {
 import {
   verifyBuildCoverage,
   verifyCheckResults,
+  verifyOllamaHostEvidence,
   verifyRunEvidence,
 } from "../scripts/verify-run-evidence.ts";
 import { evaluatePromotionGate } from "../scripts/promotion-gate.ts";
@@ -476,6 +477,22 @@ void test("verifyRunEvidence mensyaratkan cakupan target, pemeriksaan, model, sa
     () => verifyRunEvidence(validStagingEvidence({ candidateSha: SHA_A }), expected, config),
     /candidateSha/,
   );
+  const hostOllama = validStagingEvidence().ollama;
+  assert.throws(() => {
+    verifyOllamaHostEvidence({ ...hostOllama, mode: "local" });
+  }, /wajib host/);
+  assert.throws(() => {
+    verifyOllamaHostEvidence({ ...hostOllama, baseUrl: "http://ollama:11434" });
+  }, /host-only/);
+  assert.throws(() => {
+    verifyOllamaHostEvidence({
+      ...hostOllama,
+      models: hostOllama.models.map((entry) => ({
+        ...entry,
+        actualDigest: "f".repeat(64),
+      })),
+    });
+  }, /tidak cocok/);
 });
 
 void test("evaluatePromotionGate lulus hanya saat bukti run, staging, finalizer, dan Git cocok", () => {

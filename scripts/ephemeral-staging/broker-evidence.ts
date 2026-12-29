@@ -225,6 +225,67 @@ function validateModels(rawModels: unknown, label: string): void {
   }
 }
 
+function validateOllamaHostEvidence(raw: unknown, label: string): void {
+  const ollama = requireRecord(raw, `${label}.ollama`);
+  if (ollama["mode"] !== "host") fail(`${label}.ollama.mode wajib host`);
+  if (ollama["baseUrl"] !== "http://host.docker.internal:11434") {
+    fail(`${label}.ollama.baseUrl wajib host-only`);
+  }
+  if (ollama["tagsUrl"] !== "http://127.0.0.1:11434/api/tags") {
+    fail(`${label}.ollama.tagsUrl wajib loopback host`);
+  }
+  requireString(ollama["serverVersion"], `${label}.ollama.serverVersion`);
+  if (ollama["inferenceVerified"] !== true) {
+    fail(`${label}.ollama.inferenceVerified wajib true`);
+  }
+  if (ollama["embeddingVerified"] !== true) {
+    fail(`${label}.ollama.embeddingVerified wajib true`);
+  }
+  const probe = requireRecord(ollama["containerProbe"], `${label}.ollama.containerProbe`);
+  if (probe["reachable"] !== true) {
+    fail(`${label}.ollama.containerProbe.reachable wajib true`);
+  }
+  requireString(probe["version"], `${label}.ollama.containerProbe.version`);
+  if (probe["chatResponded"] !== true) {
+    fail(`${label}.ollama.containerProbe.chatResponded wajib true`);
+  }
+  requirePositiveInteger(probe["modelCount"], `${label}.ollama.containerProbe.modelCount`);
+  requirePositiveInteger(
+    probe["embeddingDimensions"],
+    `${label}.ollama.containerProbe.embeddingDimensions`,
+  );
+  if (!isUnknownArray(ollama["models"]) || ollama["models"].length === 0) {
+    fail(`${label}.ollama.models wajib berisi model host`);
+  }
+  for (const entryRaw of ollama["models"]) {
+    const entry = requireRecord(entryRaw, `${label}.ollama.models`);
+    const name = requireString(entry["name"], `${label}.ollama.models.name`);
+    const expectedDigest = requireHexDigest(
+      entry["expectedDigest"],
+      `${label}.ollama.models.expectedDigest ${name}`,
+    );
+    const actualDigest = requireHexDigest(
+      entry["actualDigest"],
+      `${label}.ollama.models.actualDigest ${name}`,
+    );
+    const expectedSize = requirePositiveInteger(
+      entry["expectedSize"],
+      `${label}.ollama.models.expectedSize ${name}`,
+    );
+    const actualSize = requirePositiveInteger(
+      entry["actualSize"],
+      `${label}.ollama.models.actualSize ${name}`,
+    );
+    if (
+      entry["matched"] !== true ||
+      expectedDigest !== actualDigest ||
+      expectedSize !== actualSize
+    ) {
+      fail(`${label}.ollama model tidak cocok dengan lock: ${name}`);
+    }
+  }
+}
+
 export function validateStagingEvidence(
   input: unknown,
   expected: StagingEvidenceExpectation,
@@ -271,6 +332,7 @@ export function validateStagingEvidence(
   if (Number.isNaN(Date.parse(generatedAt))) fail(`${label}.generatedAt tidak valid`);
   validateBuildEvidence(raw["build"], label);
   validateModels(raw["models"], label);
+  validateOllamaHostEvidence(raw["ollama"], label);
   validateChecks(raw["checks"], label);
   const execution = requireRecord(raw["execution"], `${label}.execution`);
   if (execution["runtime"] !== "supervisor-gpu-runtime") {

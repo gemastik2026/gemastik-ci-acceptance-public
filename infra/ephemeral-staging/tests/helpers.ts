@@ -51,6 +51,30 @@ export interface CheckEvidence {
   durationMs?: number;
 }
 
+export interface OllamaHostEvidence {
+  mode: "host";
+  baseUrl: string;
+  tagsUrl: string;
+  serverVersion: string;
+  containerProbe: {
+    reachable: boolean;
+    version: string;
+    modelCount: number;
+    embeddingDimensions: number;
+    chatResponded: boolean;
+  };
+  inferenceVerified: boolean;
+  embeddingVerified: boolean;
+  models: Array<{
+    name: string;
+    expectedDigest: string;
+    actualDigest: string;
+    expectedSize: number;
+    actualSize: number;
+    matched: boolean;
+  }>;
+}
+
 export interface StagingEvidence {
   kind: "staging-evidence";
   version: 1;
@@ -64,6 +88,7 @@ export interface StagingEvidence {
   mode: "warm" | "cold";
   build: BuildEvidence;
   models: ModelEvidence[];
+  ollama: OllamaHostEvidence;
   checks: CheckEvidence[];
   imageIdentityVerified: boolean;
   sanitized: boolean;
@@ -215,6 +240,31 @@ export function validStagingEvidence(overrides: Partial<StagingEvidence> = {}): 
       ],
     },
     models: [{ name: "ollama:gemma4", digest: `sha256:${"3".repeat(64)}` }],
+    ollama: {
+      mode: "host",
+      baseUrl: "http://host.docker.internal:11434",
+      tagsUrl: "http://127.0.0.1:11434/api/tags",
+      serverVersion: "0.32.13",
+      containerProbe: {
+        reachable: true,
+        version: "0.32.13",
+        modelCount: 2,
+        embeddingDimensions: 1024,
+        chatResponded: true,
+      },
+      inferenceVerified: true,
+      embeddingVerified: true,
+      models: [
+        {
+          name: "gemma4:26b",
+          expectedDigest: "3".repeat(64),
+          actualDigest: "3".repeat(64),
+          expectedSize: 18731025629,
+          actualSize: 18731025629,
+          matched: true,
+        },
+      ],
+    },
     checks: [
       { name: "platform-admin-mcp-discovery-publish", status: "success" },
       { name: "ppid-chat-request-officer-status", status: "success" },
