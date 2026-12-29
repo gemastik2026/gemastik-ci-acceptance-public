@@ -138,7 +138,7 @@ test("Firecrawl: halaman terkendali diambil dan hasilnya masuk alur pengetahuan"
           scrapeSource.published = true;
           return true;
         }
-        return raw["availableAction"] === "publish";
+        return raw["availableAction"] === "publish" && raw["pendingAction"] === null;
       },
       120_000,
       500,
