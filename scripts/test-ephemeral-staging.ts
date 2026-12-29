@@ -846,6 +846,10 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
       environment.secrets.lightragSigningSecret,
     );
     assert.equal(environment.env["AI_PLANE_OLLAMA_URL"], "http://host.docker.internal:11434");
+    assert.equal(environment.env["NODE_ENV"], "development");
+    assert.equal(environment.env["ENVIRONMENT"], "test");
+    assert.equal(environment.env["PLATFORM_MCP_AGGREGATE_DEV"], "true");
+    assert.equal(environment.env["GOV_AGENT_FORM_AI_ENABLED"], "false");
     assert.ok((environment.env["DUKCAPIL_DATABASE_URL"] ?? "").startsWith("sqlite:////data/"));
     assert.ok((environment.env["DPMPTSP_DATABASE_URL"] ?? "").startsWith("sqlite:////data/"));
     assert.equal(environment.databaseNames.platform.includes("777-2"), true);
@@ -863,6 +867,9 @@ void test("Override staging memakai nama unik dan lingkungan sintetis", () => {
     assert.ok(main.includes('PLATFORM_MCP_AGGREGATE_DEV: "true"'));
     assert.ok(main.includes("extra_hosts: !reset []"));
     assert.ok(main.includes("- host.docker.internal"));
+    assert.ok(main.includes("ports: !override"));
+    assert.ok(main.includes("127.0.0.1:${PLATFORM_API_PORT:?"));
+    assert.ok(main.includes("127.0.0.1:${DUKCAPIL_MCP_PORT:?"));
     assert.ok(main.includes("127.0.0.1:${OLLAMA_HOST_PORT:?"));
     assert.ok(!main.includes("gemastik_default"));
     const rootCompose = readFileSync(path.join(paths.configDir, "compose-root.yml"), "utf8");

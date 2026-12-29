@@ -1017,9 +1017,14 @@ export function augmentStagingRuntimeEnvironment(prepared: StartedRun): void {
   setDefault("DUKCAPIL_ADMIN_ORIGINS", dukcapilApiUrl);
   setDefault("DUKCAPIL_COOKIE_SECURE", "false");
   setDefault("DUKCAPIL_MCP_ALLOWED_ORIGINS", "");
+  setDefault("DUKCAPIL_LOGIN_RATE_LIMIT_PER_MINUTE", "100");
+  setDefault("DUKCAPIL_MCP_RATE_LIMIT_PER_MINUTE", "1000");
   setDefault("DPMPTSP_ADMIN_ORIGINS", dpmptspApiUrl);
   setDefault("DPMPTSP_COOKIE_SECURE", "false");
   setDefault("DPMPTSP_MCP_ALLOWED_ORIGINS", "");
+  setDefault("DPMPTSP_LOGIN_RATE_LIMIT_PER_MINUTE", "100");
+  setDefault("DPMPTSP_MCP_RATE_LIMIT_PER_MINUTE", "1000");
+  setDefault("WORKER_POLL_INTERVAL_MS", "500");
   setDefault("GOV_AGENT_MCP_APPS_ENABLED", "true");
   setDefault("GOV_AGENT_FORM_ENABLED", "true");
   setDefault("GOV_AGENT_FORM_AI_ENABLED", "true");
